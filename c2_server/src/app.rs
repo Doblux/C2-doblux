@@ -25,6 +25,15 @@ pub struct App {
     pub show_ai_panel: bool,
     pub theme: Theme,
     pub theme_index: usize,
+
+    // Labels para el hint del prefix (vienen del config)
+    pub key_prefix: String,
+    pub key_rename: String,
+    pub key_analyze: String,
+    pub key_toggle_ai: String,
+    pub key_theme: String,
+    pub key_select_prev: String,
+    pub key_select_next: String,
 }
 
 impl App {
@@ -60,6 +69,13 @@ impl App {
             show_ai_panel: false,
             theme: themes[0].clone(),
             theme_index: 0,
+            key_prefix: "ctrl+b".to_string(),
+            key_rename: "r".to_string(),
+            key_analyze: "i".to_string(),
+            key_toggle_ai: "a".to_string(),
+            key_theme: "t".to_string(),
+            key_select_prev: "up".to_string(),
+            key_select_next: "down".to_string(),
         }
     }
 
@@ -111,12 +127,12 @@ impl App {
     }
 
     /*pub fn current_terminal_input(&self) -> String {
-        if let Some(agente) = self.current_agent() {
-            agente.terminal_input.clone()
-        } else {
-            String::new()
-        }
-    }*/
+      if let Some(agente) = self.current_agent() {
+      agente.terminal_input.clone()
+      } else {
+      String::new()
+      }
+      }*/
 
     pub fn quit(&mut self) {
         self.should_quit = true;
@@ -133,7 +149,7 @@ impl App {
         self.cursor_visible = true;
         self.last_blink = Instant::now();
     }
-    
+
     pub fn next_theme(&mut self) {
         let themes = Theme::all();
         self.theme_index = (self.theme_index + 1) % themes.len();

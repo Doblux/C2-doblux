@@ -5,6 +5,7 @@ mod agente;
 mod ai_agent;
 mod theme;
 mod markdown;
+mod config;
 use ratatui::{prelude::*, crossterm::event};
 use app::App;
 use tokio::sync::mpsc;
@@ -12,6 +13,7 @@ use std::env;
 use std::time::Duration;
 use tokio::time::{interval, MissedTickBehavior};
 use ai_agent::{AiAgent, AiEvent};
+use config::{load_config, Keymap, Action};
 
 /// Evento de entrada unificado: teclado o ratón.
 enum AppEvent {
@@ -37,6 +39,17 @@ async fn main() -> color_eyre::Result<()> {
         .unwrap_or(4444);
 
     let mut app = App::new(puerto);
+    let cfg = load_config();
+    let mut keymap = Keymap::from_config(&cfg);
+
+    // Labels para la UI
+    app.key_prefix = cfg.prefix_key.clone();
+    app.key_rename = cfg.rename.clone();
+    app.key_analyze = cfg.analyze.clone();
+    app.key_toggle_ai = cfg.toggle_ai.clone();
+    app.key_theme = cfg.theme.clone();
+    app.key_select_prev = cfg.select_prev.clone();
+    app.key_select_next = cfg.select_next.clone();
 
     let ai = match AiAgent::from_env() {
         Ok(agent) => Some(agent),
@@ -199,171 +212,163 @@ async fn main() -> color_eyre::Result<()> {
 
                     // ── TECLADO ───────────────────────────────────────────────
                     AppEvent::Key(key) => {
-
-                        // --- Cancelar renaming con Esc ---
-                        if app.renaming && key.code == event::KeyCode::Esc {
-                            if let Some(agente) = app.current_agent_mut() {
-                                if let Some(respaldo) = &agente.backup_nombre {
-                                    agente.nombre = respaldo.clone();
-                                }
-                            }
-                            app.renaming = false;
-                            continue;
-                        }
-
-                        // --- Salir con Esc o Ctrl+C ---
-                        if key.code == event::KeyCode::Esc
-                            || (key.modifiers.contains(event::KeyModifiers::CONTROL)
-                                && key.code == event::KeyCode::Char('c'))
-                        {
-                            app.quit();
-                            continue;
-                        }
-
-                        // --- Modo renaming ---
+                        // ── 1. Modo renaming (modal, fuera del Keymap) ──────────────
                         if app.renaming {
-                            if let Some(agente) = app.current_agent_mut() {
-                                match key.code {
-                                    event::KeyCode::Enter => {
-                                        agente.validate_or_restore_name();
-                                        app.renaming = false;
+                            match key.code {
+                                event::KeyCode::Esc => {
+                                    if let Some(agente) = app.current_agent_mut() {
+                                        if let Some(respaldo) = &agente.backup_nombre {
+                                            agente.nombre = respaldo.clone();
+                                        }
                                     }
-                                    event::KeyCode::Char(c) => {
+                                    app.renaming = false;
+                                }
+                                event::KeyCode::Enter => {
+                                    if let Some(agente) = app.current_agent_mut() {
+                                        agente.validate_or_restore_name();
+                                    }
+                                    app.renaming = false;
+                                }
+                                event::KeyCode::Char(c) => {
+                                    if let Some(agente) = app.current_agent_mut() {
                                         agente.add_char_to_name(c);
                                     }
-                                    event::KeyCode::Backspace => {
+                                }
+                                event::KeyCode::Backspace => {
+                                    if let Some(agente) = app.current_agent_mut() {
                                         agente.del_char_to_name();
                                     }
-                                    _ => {}
-                                }
-                            }
-                            continue;
-                        }
-
-                        // --- Prefijo Ctrl+B ---
-                        if app.ctrl_b_prefix {
-                            app.ctrl_b_prefix = false;
-                            match key.code {
-                                event::KeyCode::Char('r') | event::KeyCode::Char('R') => {
-                                    if let Some(agente) = app.current_agent_mut() {
-                                        agente.backupear_nombre();
-                                        app.renaming = true;
-                                    }
-                                }
-                                event::KeyCode::Char('a') | event::KeyCode::Char('A') => {
-                                    app.show_ai_panel = !app.show_ai_panel;
-                                }
-                                event::KeyCode::Up => {
-                                    if app.agente_seleccionado > 0 {
-                                        app.agente_seleccionado -= 1;
-                                    }
-                                }
-                                event::KeyCode::Down => {
-                                    if !app.agentes.is_empty()
-                                        && app.agente_seleccionado < app.agentes.len() - 1
-                                    {
-                                        app.agente_seleccionado += 1;
-                                    }
-                                }
-                                event::KeyCode::Char('i') | event::KeyCode::Char('I') => {
-                                    if let (Some(ai_agent), Some(agente)) = (&ai, app.current_agent()) {
-                                        // 1. Clonamos todo lo que necesitamos del agente
-                                        let ip = agente.ip.clone();
-                                        let nombre = agente.nombre.clone();
-                                        let output = agente.terminal_output.clone();
-
-                                        // 2. Ahora sí podemos pedir el borrow mutable (el inmutable ya no vive)
-                                        if let Some(ag) = app.current_agent_mut() {
-                                            ag.ai_loading = true;
-                                            ag.ai_response = String::from("Analizando...");
-                                        }
-
-                                        // 3. Llamamos a Gemini con los clones
-                                        ai_agent.request_analysis(
-                                            tx_ai.clone(),
-                                            ip,
-                                            nombre,
-                                            &output,
-                                        );
-                                    }
-                                }
-                                event::KeyCode::Char('t') | event::KeyCode::Char('T') => {
-                                    app.next_theme();
                                 }
                                 _ => {}
                             }
                             continue;
                         }
 
-                        // --- Detectar Ctrl+B ---
+                        // ── 2. Ctrl+C siempre sale (seguridad, aunque quit esté en config) ──
                         if key.modifiers.contains(event::KeyModifiers::CONTROL)
-                            && key.code == event::KeyCode::Char('b')
+                            && key.code == event::KeyCode::Char('c')
                         {
-                            app.ctrl_b_prefix = true;
+                            app.quit();
                             continue;
                         }
 
-                        // --- Alt+Enter: enviar comando ───────────────────────
-                        let es_alt_enter = key.modifiers.contains(event::KeyModifiers::ALT)
-                            && key.code == event::KeyCode::Enter;
+                        // ── 3. Keymap ───────────────────────────────────────────────
+                        if let Some(action) = keymap.handle_key_event(key) {
+                            match action {
+                                Action::Quit => app.quit(),
 
-                        if es_alt_enter {
-                            if let Some(agente) = app.current_agent_mut() {
-                                if let Err(e) = agente.send_input().await {
-                                    agente.terminal_output.push_str(
-                                        &format!("[!] Error de envío: {e}\n"),
-                                    );
+                                Action::Send => {
+                                    if let Some(agente) = app.current_agent_mut() {
+                                        if let Err(e) = agente.send_input().await {
+                                            agente.terminal_output.push_str(&format!("[!] Error de envío: {e}\n"));
+                                        }
+                                    }
+                                    app.force_cursor_visible();
+                                }
+
+                                Action::Newline => {
+                                    if let Some(agente) = app.current_agent_mut() {
+                                        agente.insert_char('\n');
+                                    }
+                                    app.force_cursor_visible();
+                                }
+
+                                Action::ToggleAi => {
+                                    app.show_ai_panel = !app.show_ai_panel;
+                                }
+
+                                Action::Analyze => {
+                                    if let (Some(ai_agent), Some(agente)) = (&ai, app.current_agent()) {
+                                        let ip = agente.ip.clone();
+                                        let nombre = agente.nombre.clone();
+                                        let output = agente.terminal_output.clone();
+
+                                        if let Some(ag) = app.current_agent_mut() {
+                                            ag.ai_loading = true;
+                                            ag.ai_response = String::from("Analizando...");
+                                        }
+
+                                        ai_agent.request_analysis(tx_ai.clone(), ip, nombre, &output);
+                                    }
+                                }
+
+                                Action::Rename => {
+                                    if let Some(agente) = app.current_agent_mut() {
+                                        agente.backupear_nombre();
+                                        app.renaming = true;
+                                    }
+                                }
+
+                                Action::Theme => app.next_theme(),
+
+                                Action::SelectPrev => {
+                                    if app.agente_seleccionado > 0 {
+                                        app.agente_seleccionado -= 1;
+                                    }
+                                }
+
+                                Action::SelectNext => {
+                                    if !app.agentes.is_empty()
+                                        && app.agente_seleccionado < app.agentes.len() - 1
+                                    {
+                                        app.agente_seleccionado += 1;
+                                    }
                                 }
                             }
-                            app.force_cursor_visible();
+                            // Sincronizar estado del prefix para la UI
+                            app.ctrl_b_prefix = keymap.awaiting_prefix;
                             continue;
                         }
 
-                        let es_alt_up = key.modifiers.contains(event::KeyModifiers::ALT)
-                            && key.code == event::KeyCode::Up;
+                        // Si el keymap consumió el prefix (awaiting_prefix pasó a true) y no hubo acción
+                        app.ctrl_b_prefix = keymap.awaiting_prefix;
+                        if keymap.awaiting_prefix {
+                            // Acaba de activarse el prefix → no procesar como input
+                            continue;
+                        }
 
-                        if es_alt_up {
-                            if let Some(agente) = app.current_agent_mut() {
-                                if let Some(cmd) = agente.history_up() {
-                                    agente.terminal_input = cmd;
-                                    // Mover el cursor al final del comando recuperado
-                                    agente.cursor_pos = agente.terminal_input.len();
+                        // ── 4. History Alt+Up / Alt+Down (no están en el Keymap) ────
+                        if key.modifiers.contains(event::KeyModifiers::ALT) {
+                            match key.code {
+                                event::KeyCode::Up => {
+                                    if let Some(agente) = app.current_agent_mut() {
+                                        if let Some(cmd) = agente.history_up() {
+                                            agente.terminal_input = cmd;
+                                            agente.cursor_pos = agente.terminal_input.len();
+                                        }
+                                    }
+                                    app.force_cursor_visible();
+                                    continue;
                                 }
-                            }
-                            app.force_cursor_visible();
-                            continue;
-                        }
-
-                        let es_alt_down = key.modifiers.contains(event::KeyModifiers::ALT)
-                            && key.code == event::KeyCode::Down;
-
-                        if es_alt_down {
-                            if let Some(agente) = app.current_agent_mut() {
-                                if let Some(cmd) = agente.history_down() {
-                                    agente.terminal_input = cmd;
-                                    agente.cursor_pos = agente.terminal_input.len();
+                                event::KeyCode::Down => {
+                                    if let Some(agente) = app.current_agent_mut() {
+                                        if let Some(cmd) = agente.history_down() {
+                                            agente.terminal_input = cmd;
+                                            agente.cursor_pos = agente.terminal_input.len();
+                                        }
+                                    }
+                                    app.force_cursor_visible();
+                                    continue;
                                 }
+                                _ => {}
                             }
-                            app.force_cursor_visible();
-                            continue;
                         }
-                        // --- Input del agente seleccionado ──────────────────
-                        // Leemos output_rect ANTES del borrow mutable para usarlo
-                        // dentro de los arms de PageUp / PageDown.
+
+                        // ── 5. Input normal del agente (Char, flechas, PageUp/Down…) ─
                         let output_rect_snap = app.output_rect.get();
 
                         if let Some(actual_agente) = app.current_agent_mut() {
                             match key.code {
                                 event::KeyCode::Char(c) => {
-                                    actual_agente.insert_char(c);
-                                    app.force_cursor_visible();
+                                    if !key.modifiers.intersects(
+                                        event::KeyModifiers::CONTROL | event::KeyModifiers::ALT
+                                    ) {
+                                        actual_agente.insert_char(c);
+                                        app.force_cursor_visible();
+                                    }
                                 }
                                 event::KeyCode::Backspace => {
                                     actual_agente.backspace();
-                                    app.force_cursor_visible();
-                                }
-                                event::KeyCode::Enter => {
-                                    actual_agente.insert_char('\n');
                                     app.force_cursor_visible();
                                 }
                                 event::KeyCode::Left => {
@@ -392,7 +397,6 @@ async fn main() -> color_eyre::Result<()> {
                                 }
                                 event::KeyCode::Home => {
                                     if key.modifiers.contains(event::KeyModifiers::ALT) {
-                                        // Alt+Home → ir al principio del output
                                         actual_agente.scroll_offset = 0;
                                         actual_agente.auto_scroll = false;
                                     } else {
@@ -402,9 +406,6 @@ async fn main() -> color_eyre::Result<()> {
                                 }
                                 event::KeyCode::End => {
                                     if key.modifiers.contains(event::KeyModifiers::ALT) {
-                                        // Alt+End → reactivar auto_scroll.
-                                        // ui::draw() calculará el offset real en el
-                                        // siguiente frame; no necesitamos u16::MAX.
                                         actual_agente.auto_scroll = true;
                                     } else {
                                         actual_agente.move_end();
@@ -419,20 +420,13 @@ async fn main() -> color_eyre::Result<()> {
                                     }
                                     app.force_cursor_visible();
                                 }
-
-                                // ── PageUp ────────────────────────────────────
                                 event::KeyCode::PageUp => {
-                                    // si veníamos de auto_scroll, materializamos
-                                    // el offset máximo real antes de restar, para no
-                                    // partir de u16::MAX y quedar en un valor enorme.
                                     if actual_agente.auto_scroll {
                                         actual_agente.scroll_offset = output_rect_snap
                                             .map(|r| ui::compute_max_scroll(&actual_agente.terminal_output, r))
                                             .unwrap_or(0);
                                         actual_agente.auto_scroll = false;
                                     }
-                                    // Desplazamiento = altura interna del panel (página completa),
-                                    // igual que en un terminal real (tmux, screen, etc.).
                                     let page = output_rect_snap
                                         .map(|r| r.height.saturating_sub(2).max(1))
                                         .unwrap_or(10);
@@ -440,11 +434,7 @@ async fn main() -> color_eyre::Result<()> {
                                         actual_agente.scroll_offset.saturating_sub(page);
                                     app.force_cursor_visible();
                                 }
-
-                                // ── PageDown ──────────────────────────────────
                                 event::KeyCode::PageDown => {
-                                    // clampear al máximo y reactivar auto_scroll
-                                    // si el usuario llega al fondo.
                                     let max = output_rect_snap
                                         .map(|r| ui::compute_max_scroll(&actual_agente.terminal_output, r))
                                         .unwrap_or(0);
@@ -458,11 +448,10 @@ async fn main() -> color_eyre::Result<()> {
                                     }
                                     app.force_cursor_visible();
                                 }
-
                                 _ => {}
                             }
                         }
-                    } // fin AppEvent::Key
+                    }
                 } // fin match evento_input
             }
 
@@ -488,3 +477,12 @@ async fn main() -> color_eyre::Result<()> {
     )?;
     Ok(())
 }
+
+/* Flujo del teclado
+Arranca → load_config() lee/crea ~/.config/c2-doblux/config.json
+Keymap::from_config arma los mapas
+Tecla → hilo de input → AppEvent::Key
+keymap.handle_key_event → Option<Action>
+Acciones configurables (quit, send, newline, prefix + r/a/i/t/↑/↓)
+El resto (cursor, scroll, history) queda como input normal
+*/

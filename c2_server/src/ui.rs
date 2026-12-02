@@ -134,17 +134,24 @@ pub fn draw(f: &mut Frame, app: &App) {
 
         // ── Hint Ctrl+B en la barra inferior del bloque terminal ──────────────
         let bottom_title = if app.ctrl_b_prefix {
+            let prev = display_key(&app.key_select_prev);
+            let next = display_key(&app.key_select_next);
+            let rename = display_key(&app.key_rename);
+            let analyze = display_key(&app.key_analyze);
+            let toggle = display_key(&app.key_toggle_ai);
+            let theme_key = display_key(&app.key_theme);
+            let prefix = display_key(&app.key_prefix);
             Line::from(vec![
-                Span::styled(" Ctrl+B: ",     theme.help_key),
-                Span::styled("↑/↓",           theme.help_key),
-                Span::styled(" Agente | ",    theme.help),
-                Span::styled("R",             theme.help_key),
+                Span::styled(format!(" {prefix}: "), theme.help_key),
+                Span::styled(format!("{prev}/{next}"), theme.help_key),
+                Span::styled(" Agente | ", theme.help),
+                Span::styled(rename, theme.help_key),
                 Span::styled(" Renombrar | ", theme.help),
-                Span::styled("I",             theme.help_key),
-                Span::styled(" Analizar | ",  theme.help),
-                Span::styled("A",             theme.help_key),
-                Span::styled(" IA | ",        theme.help),
-                Span::styled("T",             theme.help_key),
+                Span::styled(analyze, theme.help_key),
+                Span::styled(" Analizar | ", theme.help),
+                Span::styled(toggle, theme.help_key),
+                Span::styled(" IA | ", theme.help),
+                Span::styled(theme_key, theme.help_key),
                 Span::styled(format!(" Tema ({}) ", theme.name), theme.help),
             ])
         } else {
@@ -299,9 +306,11 @@ pub fn draw(f: &mut Frame, app: &App) {
                     .style(theme.ai_loading)
                     .wrap(Wrap { trim: false })
             } else if agente.ai_response.is_empty() {
-                Paragraph::new(
-                    " Sin análisis.\n\n Presioná Ctrl+B → I para analizar la salida del agente seleccionado.",
-                )
+                Paragraph::new(format!(
+                        " Sin análisis.\n\n Presioná {} → {} para analizar la salida del agente seleccionado.",
+                        display_key(&app.key_prefix),
+                        display_key(&app.key_analyze),
+                ))
                     .block(ai_block)
                     .style(theme.help)
                     .wrap(Wrap { trim: false })
@@ -412,4 +421,38 @@ fn wrap_text(text: &str, width: usize) -> String {
         result.push(c);
     }
     result
+}
+
+/// Convierte el string del config a algo legible en el hint.
+fn display_key(s: &str) -> String {
+    let s = s.trim().to_lowercase();
+    match s.as_str() {
+        "up" => "↑".to_string(),
+        "down" => "↓".to_string(),
+        "left" => "←".to_string(),
+        "right" => "→".to_string(),
+        "esc" | "escape" => "Esc".to_string(),
+        "enter" | "return" => "Enter".to_string(),
+        "tab" => "Tab".to_string(),
+        "space" => "Space".to_string(),
+        other if other.contains('+') => {
+            // ctrl+b → Ctrl+B, alt+enter → Alt+Enter
+            other
+                .split('+')
+                .map(|part| {
+                    let p = part.trim();
+                    match p {
+                        "ctrl" | "control" => "Ctrl".to_string(),
+                        "alt" => "Alt".to_string(),
+                        "shift" => "Shift".to_string(),
+                        c if c.len() == 1 => c.to_uppercase(),
+                        _ => p.to_string(),
+                    }
+                })
+            .collect::<Vec<_>>()
+                .join("+")
+        }
+        other if other.chars().count() == 1 => other.to_uppercase(),
+        other => other.to_string(),
+    }
 }

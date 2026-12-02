@@ -319,15 +319,27 @@ impl Agente {
         if data.is_empty() {
             return false;
         }
-        if data.contains(&0u8) {
-            return true;
+
+        // UTF-16 con BOM.
+        if data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]) {
+            return false;
         }
-        let non_printable = data
-            .iter()
-            .filter(|&&b| b < 8 || (b > 13 && b < 32) || b == 127)
-            .count();
-        let ratio = non_printable as f32 / data.len() as f32;
-        data.len() >= 16 && ratio > 0.25
+
+        // UTF-8 con BOM.
+        let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+
+        // Si es UTF-8 válido y no contiene controles inesperados,
+        // probablemente sea texto.
+        if std::str::from_utf8(data).is_ok() {
+            let control_bytes = data
+                .iter()
+                .filter(|&&b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r'))
+                .count();
+
+            return control_bytes as f32 / data.len() as f32 > 0.10;
+        }
+
+        true
     }
 
     /// Procesa bytes de texto: descarta ANSI/OSC, procesa `\b` y filtra `\r`.
