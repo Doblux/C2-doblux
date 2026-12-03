@@ -62,7 +62,6 @@ async fn main() -> color_eyre::Result<()> {
 
     let (tx_ai, mut rx_ai) = mpsc::channel::<AiEvent>(8);
 
-
     let (tx_red, mut rx_red) = mpsc::channel(32);
     let (tx_input, mut rx_input) = mpsc::channel::<AppEvent>(32);
 
@@ -120,8 +119,6 @@ async fn main() -> color_eyre::Result<()> {
                                 conn::CloseReason::IdleTimeout  => "[*] Agente desconectado (timeout de inactividad).\n",
                                 conn::CloseReason::ChannelClosed => "[!] Agente desconectado (canal interno cerrado).\n",
                             };
-                            // Escribimos el mensaje si el agente todavía existe
-                            // (puede no tenerlo visible si se elimina al instante, pero queda en log).
                             if let Some(agente) = app.agentes.get_mut(index) {
                                 agente.terminal_output.push_str(msg);
                             }
@@ -139,17 +136,11 @@ async fn main() -> color_eyre::Result<()> {
             // Eventos de Inteligencia Artificial ------------------------------------------------------------
             Some(ai_event) = rx_ai.recv() => {
                 match ai_event {
-                    AiEvent::Response { addr, text } => {
-                        if let Some(agente) = app.agentes.iter_mut().find(|a| a.ip == addr) {
-                            agente.ai_response = text;
-                            agente.ai_loading = false;
-                        }
+                    AiEvent::Response { id, text } => {
+                        app.apply_ai_response(id, text);
                     }
-                    AiEvent::Error { addr, err } => {
-                        if let Some(agente) = app.agentes.iter_mut().find(|a| a.ip == addr) {
-                            agente.ai_response = format!("[Error IA] {err}");
-                            agente.ai_loading = false;
-                        }
+                    AiEvent::Error { id, err } => {
+                        app.apply_ai_error(id, err);
                     }
                 }
             }
@@ -164,14 +155,9 @@ async fn main() -> color_eyre::Result<()> {
 
                             // ── Rueda arriba ──────────────────────────────────
                             event::MouseEventKind::ScrollUp => {
-                                // Leemos el rect ANTES del borrow mutable del agente.
-                                // Cell::get() solo requiere &self, no hay conflicto.
                                 let rect = app.output_rect.get();
                                 if let Some(agente) = app.current_agent_mut() {
                                     if agente.auto_scroll {
-                                        // si veníamos de auto_scroll, primero
-                                        // materializamos el offset real (máximo) antes
-                                        // de restar, para no partir de u16::MAX.
                                         agente.scroll_offset = rect
                                             .map(|r| ui::compute_max_scroll(&agente.terminal_output, r))
                                             .unwrap_or(0);
@@ -185,8 +171,6 @@ async fn main() -> color_eyre::Result<()> {
                             event::MouseEventKind::ScrollDown => {
                                 let rect = app.output_rect.get();
                                 if let Some(agente) = app.current_agent_mut() {
-                                    // clampear al máximo real y reactivar auto_scroll
-                                    // si el usuario llega al fondo.
                                     let max = rect
                                         .map(|r| ui::compute_max_scroll(&agente.terminal_output, r))
                                         .unwrap_or(0);
@@ -294,6 +278,7 @@ async fn main() -> color_eyre::Result<()> {
 
                                 Action::Analyze => {
                                     if let (Some(ai_agent), Some(agente)) = (&ai, app.current_agent()) {
+                                        let id = agente.id;
                                         let ip = agente.ip.clone();
                                         let nombre = agente.nombre.clone();
                                         let output = agente.terminal_output.clone();
@@ -303,7 +288,7 @@ async fn main() -> color_eyre::Result<()> {
                                             ag.ai_response = String::from("Analizando...");
                                         }
 
-                                        ai_agent.request_analysis(tx_ai.clone(), ip, nombre, &output);
+                                        ai_agent.request_analysis(tx_ai.clone(), id, ip, nombre, &output);
                                     }
                                 }
 
@@ -338,7 +323,6 @@ async fn main() -> color_eyre::Result<()> {
                         // Si el keymap consumió el prefix (awaiting_prefix pasó a true) y no hubo acción
                         app.ctrl_b_prefix = keymap.awaiting_prefix;
                         if keymap.awaiting_prefix {
-                            // Acaba de activarse el prefix → no procesar como input
                             continue;
                         }
 
@@ -492,12 +476,3 @@ async fn main() -> color_eyre::Result<()> {
     )?;
     Ok(())
 }
-
-/* Flujo del teclado
-   Arranca → load_config() lee/crea ~/.config/c2-doblux/config.json
-   Keymap::from_config arma los mapas
-   Tecla → hilo de input → AppEvent::Key
-   keymap.handle_key_event → Option<Action>
-   Acciones configurables (quit, send, newline, prefix + r/a/i/t/↑/↓)
-   El resto (cursor, scroll, history) queda como input normal
-   */

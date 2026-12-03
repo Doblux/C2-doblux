@@ -80,11 +80,12 @@ impl App {
         }
     }
 
-    pub fn add_agent(&mut self,
+    pub fn add_agent(
+        &mut self,
         id: ConnId,
         addr: SocketAddr,
-        tx_out: tokio::sync::mpsc::Sender<Vec<u8>>)
-        {
+        tx_out: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) {
         let nuevo_agente = Agente {
             id,
             ip: addr.to_string(),
@@ -116,6 +117,24 @@ impl App {
         }
     }
 
+    pub fn apply_ai_response(&mut self, id: ConnId, text: String) {
+        if let Some(agente) = self.agentes.iter_mut().find(|a| a.id == id) {
+            agente.ai_response = text;
+            agente.ai_loading = false;
+        } else {
+            eprintln!("[IA] Respuesta tardía ignorada: {id} ya no está conectado");
+        }
+    }
+
+    pub fn apply_ai_error(&mut self, id: ConnId, err: String) {
+        if let Some(agente) = self.agentes.iter_mut().find(|a| a.id == id) {
+            agente.ai_response = format!("[Error IA] {err}");
+            agente.ai_loading = false;
+        } else {
+            eprintln!("[IA] Error tardío ignorado: {id} ya no está conectado ({err})");
+        }
+    }
+
     pub fn current_agent_mut(&mut self) -> Option<&mut Agente> {
         self.agentes.get_mut(self.agente_seleccionado)
     }
@@ -131,14 +150,6 @@ impl App {
             &self.banner
         }
     }
-
-    /*pub fn current_terminal_input(&self) -> String {
-      if let Some(agente) = self.current_agent() {
-      agente.terminal_input.clone()
-      } else {
-      String::new()
-      }
-      }*/
 
     pub fn quit(&mut self) {
         self.should_quit = true;

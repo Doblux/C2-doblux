@@ -1,9 +1,10 @@
 use std::time::Duration;
 use tokio::sync::mpsc;
+use crate::conn::ConnId;
 
 pub enum AiEvent {
-    Response { addr: String, text: String },
-    Error { addr: String, err: String },
+    Response { id: ConnId, text: String },
+    Error { id: ConnId, err: String },
 }
 
 pub struct AiAgent {
@@ -65,7 +66,7 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
     /// Crea el agente desde variables de entorno o valores por defecto.
     /// Variables soportadas:
     ///   AI_API_KEY   (obligatoria)
-    ///   AI_BASE_URL  (default: https://api.openai.com/v1)
+    ///   AI_BASE_URL  (default: [https://api.openai.com/v1](https://api.openai.com/v1))
     ///   AI_MODEL     (default: gpt-4o-mini)
     pub fn from_env() -> Result<Self, String> {
         let api_key = std::env::var("AI_API_KEY")
@@ -79,7 +80,7 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
         }
 
         let base_url = std::env::var("AI_BASE_URL")
-            .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+            .unwrap_or_else(|_| "[https://api.openai.com/v1](https://api.openai.com/v1)".to_string());
 
         let model = std::env::var("AI_MODEL")
             .unwrap_or_else(|_| "gpt-4o-mini".to_string());
@@ -90,7 +91,8 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
     pub fn request_analysis(
         &self,
         tx: mpsc::Sender<AiEvent>,
-        addr: String,
+        id: ConnId,
+        ip: String,
         nombre: String,
         terminal_output: &str,
     ) {
@@ -114,7 +116,7 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
                     {
                         "role": "user",
                         "content": format!(
-                            "Agente: {nombre} ({addr})\nSalida reciente de terminal:\n{recent}"
+                            "Agente: {nombre} ({ip})\nSalida reciente de terminal:\n{recent}"
                         )
                     }
                 ],
@@ -132,14 +134,14 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
                 Ok(Ok(resp)) => resp,
                 Ok(Err(e)) => {
                     let _ = tx.send(AiEvent::Error {
-                        addr,
+                        id,
                         err: format!("Error de red: {e}"),
                     }).await;
                     return;
                 }
                 Err(_) => {
                     let _ = tx.send(AiEvent::Error {
-                        addr,
+                        id,
                         err: format!("Timeout tras {}s", timeout.as_secs()),
                     }).await;
                     return;
@@ -151,7 +153,7 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
                 Ok(t) => t,
                 Err(e) => {
                     let _ = tx.send(AiEvent::Error {
-                        addr,
+                        id,
                         err: format!("Error leyendo respuesta: {e}"),
                     }).await;
                     return;
@@ -161,17 +163,17 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
             if !status.is_success() {
                 let msg = extract_api_error(&body)
                     .unwrap_or_else(|| format!("HTTP {}: {}", status.as_u16(), body));
-                let _ = tx.send(AiEvent::Error { addr, err: msg }).await;
+                let _ = tx.send(AiEvent::Error { id, err: msg }).await;
                 return;
             }
 
             match extract_openai_text(&body) {
                 Some(text) => {
-                    let _ = tx.send(AiEvent::Response { addr, text }).await;
+                    let _ = tx.send(AiEvent::Response { id, text }).await;
                 }
                 None => {
                     let _ = tx.send(AiEvent::Error {
-                        addr,
+                        id,
                         err: "La respuesta no contenía texto útil".into(),
                     }).await;
                 }
