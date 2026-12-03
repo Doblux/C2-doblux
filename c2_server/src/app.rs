@@ -83,14 +83,14 @@ impl App {
     pub fn add_agent(&mut self,
         id: ConnId,
         addr: SocketAddr,
-        stream: tokio::net::tcp::OwnedWriteHalf)
+        tx_out: tokio::sync::mpsc::Sender<Vec<u8>>)
         {
         let nuevo_agente = Agente {
             id,
             ip: addr.to_string(),
             nombre: format!("Agente-{}", addr),
             backup_nombre: None,
-            stream,
+            tx_out,
             terminal_input: String::new(),
             cursor_pos: 0,
             terminal_output: String::from("[*] Conexión establecida con éxito.\n"),

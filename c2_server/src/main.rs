@@ -71,7 +71,7 @@ async fn main() -> color_eyre::Result<()> {
     const MAX_CONNECTIONS: usize = 64;
     tokio::spawn(async move {
         let addr = format!("0.0.0.0:{}", puerto);
-        if let Err(e) = conn::listen(&addr, tx_red, MAX_CONNECTIONS).await {
+        if let Err(e) = conn::listen(&addr, tx_red, MAX_CONNECTIONS, Some(std::time::Duration::from_secs(300))).await {
             eprintln!("Error en el servidor de red: {}", e);
         }
     });
@@ -105,16 +105,30 @@ async fn main() -> color_eyre::Result<()> {
             // ── EVENTOS DE RED ────────────────────────────────────────────────
             Some(evento_red) = rx_red.recv() => {
                 match evento_red {
-                    conn::ConnEvent::Connected { id, peer, writer } => {
-                        app.add_agent(id, peer, writer);
+                    conn::ConnEvent::Connected { id, peer, tx_out } => {
+                        app.add_agent(id, peer, tx_out);
                     }
-                    conn::ConnEvent::Disconnected { id, peer } => {
-                        eprintln!("[conn] desconectado id={:?} peer={}", id, peer);
-                        if let Some(index) = app.agentes.iter().position(|a| a.id == id ) {
+                    conn::ConnEvent::Disconnected { id, peer, reason } => {
+                        eprintln!("[conn] desconectado id={} peer={} motivo={:?}", id, peer, reason);
+                        if let Some(index) = app.agentes.iter().position(|a| a.id == id) {
+                            // Mostramos el motivo en la terminal del agente antes de sacarlo.
+                            let msg = match reason {
+                                conn::CloseReason::Eof          => "[*] Agente desconectado (EOF).\n",
+                                conn::CloseReason::ReadError    => "[!] Agente desconectado (error de lectura).\n",
+                                conn::CloseReason::WriteError   => "[!] Agente desconectado (error de escritura).\n",
+                                conn::CloseReason::ClosedByUi   => "[*] Agente eliminado por el operador.\n",
+                                conn::CloseReason::IdleTimeout  => "[*] Agente desconectado (timeout de inactividad).\n",
+                                conn::CloseReason::ChannelClosed => "[!] Agente desconectado (canal interno cerrado).\n",
+                            };
+                            // Escribimos el mensaje si el agente todavía existe
+                            // (puede no tenerlo visible si se elimina al instante, pero queda en log).
+                            if let Some(agente) = app.agentes.get_mut(index) {
+                                agente.terminal_output.push_str(msg);
+                            }
                             app.remove_agent(index);
                         }
                     }
-                    conn::ConnEvent::Output { id, data } => {
+                    conn::ConnEvent::Data { id, data } => {
                         if let Some(agente) = app.agentes.iter_mut().find(|a| a.id == id) {
                             agente.append_terminal_output(&data);
                         }
@@ -480,10 +494,10 @@ async fn main() -> color_eyre::Result<()> {
 }
 
 /* Flujo del teclado
-Arranca → load_config() lee/crea ~/.config/c2-doblux/config.json
-Keymap::from_config arma los mapas
-Tecla → hilo de input → AppEvent::Key
-keymap.handle_key_event → Option<Action>
-Acciones configurables (quit, send, newline, prefix + r/a/i/t/↑/↓)
-El resto (cursor, scroll, history) queda como input normal
-*/
+   Arranca → load_config() lee/crea ~/.config/c2-doblux/config.json
+   Keymap::from_config arma los mapas
+   Tecla → hilo de input → AppEvent::Key
+   keymap.handle_key_event → Option<Action>
+   Acciones configurables (quit, send, newline, prefix + r/a/i/t/↑/↓)
+   El resto (cursor, scroll, history) queda como input normal
+   */

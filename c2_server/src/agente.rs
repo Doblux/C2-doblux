@@ -1,11 +1,13 @@
-use tokio::io::AsyncWriteExt;
 use std::collections::VecDeque;
+use tokio::sync::mpsc;
 use crate::conn::ConnId;
 
 pub struct Agente {
     pub id: ConnId,
     pub ip: String,
-    pub stream: tokio::net::tcp::OwnedWriteHalf,
+    /// Sender hacia el writer loop de conn.rs.
+    /// Dropearlo cierra la conexión con CloseReason::ClosedByUi.
+    pub tx_out: mpsc::Sender<Vec<u8>>,
     pub nombre: String,
     pub backup_nombre: Option<String>,
     pub terminal_output: String,
@@ -48,7 +50,7 @@ impl Agente {
         if self.history_index < self.history.len() {
             self.history_index += 1;
         }
-        
+
         // Si llegamos al final, significa que estamos en la "línea en blanco" actual
         if self.history_index == self.history.len() {
             Some(String::new())
@@ -231,7 +233,7 @@ impl Agente {
         }
     }
 
-    pub async fn send_input(&mut self) -> tokio::io::Result<()> {
+    pub async fn send_input(&mut self) -> Result<(), String> {
         if self.terminal_input.is_empty() {
             return Ok(());
         }
@@ -248,12 +250,24 @@ impl Agente {
             return Ok(());
         }
 
-        let mut payload = self.terminal_input.clone();
-        if !payload.ends_with('\n') {
-            payload.push('\n');
+        let mut payload = self.terminal_input.as_bytes().to_vec();
+        if payload.last() != Some(&b'\n') {
+            payload.push(b'\n');
         }
 
-        self.stream.write_all(payload.as_bytes()).await?;
+        // tx_out.send es barato (no bloquea el socket directamente).
+        // Si falla, el writer ya cerró → la conexión está muerta.
+
+        match self.tx_out.try_send(payload) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                return Err("cola de envío llena (agente saturado)".to_string());
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                return Err("conexión cerrada (tx_out)".to_string());
+            }
+        }
+
 
         let texto_enviado = self.terminal_input.trim_end_matches('\n').to_string();
         self.terminal_output.push_str(&format!("[>] {}\n", texto_enviado));

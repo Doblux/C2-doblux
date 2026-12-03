@@ -1,6 +1,7 @@
 use ratatui::{prelude::*, widgets::*};
 use crate::app::App;
 use crate::markdown::render_markdown;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // SCROLL HELPERS
 // ─────────────────────────────────────────────────────────────────────────────
@@ -8,10 +9,6 @@ use crate::markdown::render_markdown;
 /// Calcula el offset de scroll máximo (en filas) para un Paragraph renderizado
 /// con `Wrap { trim: false }`, dado el texto completo y el Rect del bloque
 /// (que incluye bordes de 1 celda por lado).
-///
-/// La función replica la lógica interna de ratatui: divide por `\n` (no por
-/// `str::lines()`, que descarta el salto final) y hace ceil-division del ancho
-/// de cada línea lógica entre el ancho visible.
 pub(crate) fn compute_max_scroll(text: &str, rect: Rect) -> u16 {
     let inner_width = rect.width.saturating_sub(2) as usize;
     let inner_height = rect.height.saturating_sub(2);
@@ -38,7 +35,6 @@ pub(crate) fn compute_max_scroll(text: &str, rect: Rect) -> u16 {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Devuelve el frame de spinner correspondiente al instante actual.
-/// Deriva el frame del tiempo de pared: rota ~8 fps sin estado extra en App.
 fn spinner_char() -> &'static str {
     const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
     let ms = std::time::SystemTime::now()
@@ -53,8 +49,6 @@ fn spinner_char() -> &'static str {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Punto de entrada del render.
-/// El `Theme` se recibe por referencia para aplicar estilos coherentes
-/// en cada widget sin hardcodear colores en este módulo.
 pub fn draw(f: &mut Frame, app: &App) {
     let theme = &app.theme;
     app.send_button_rect.set(None);
@@ -115,12 +109,26 @@ pub fn draw(f: &mut Frame, app: &App) {
             chunks[1],
         );
     } else {
-        // Altura dinámica del input (mínimo 3, máximo 10 filas)
-        let input_lines = app
+        // ── Ancho interior del input (para calcular el wrap manual) ───────────
+        let input_inner_width = chunks[1]
+            .width
+            .saturating_sub(12)
+            .saturating_sub(2)
+            .max(1) as usize;
+
+        // ── Altura dinámica del input (basada en líneas VISUALES) ─────────────
+        let (_, input_lines_count) = app
             .current_agent()
-            .map(|a| a.terminal_input.chars().filter(|&c| c == '\n').count() + 1)
-            .unwrap_or(1);
-        let input_height = (input_lines as u16 + 2).clamp(3, 10);
+            .map(|a| build_input_lines(
+                &a.terminal_input,
+                a.cursor_pos,
+                input_inner_width,
+                theme,
+                false, 
+            ))
+            .unwrap_or((vec![], 1));
+
+        let input_height = (input_lines_count as u16 + 2).clamp(3, 10);
 
         let center_chunks = Layout::vertical([
             Constraint::Min(0),
@@ -128,8 +136,6 @@ pub fn draw(f: &mut Frame, app: &App) {
         ])
             .split(chunks[1]);
 
-        // Guardamos el rect del panel de output para que el event-handler
-        // pueda calcular compute_max_scroll sin acceso al Frame.
         app.output_rect.set(Some(center_chunks[0]));
 
         // ── Hint Ctrl+B en la barra inferior del bloque terminal ──────────────
@@ -210,37 +216,13 @@ pub fn draw(f: &mut Frame, app: &App) {
 
         // ── Widget de input con cursor inline ─────────────────────────────────
         let input_widget = if let Some(agente) = app.current_agent() {
-            let text   = &agente.terminal_input;
-            let cursor = agente.cursor_pos;
-            let show   = app.cursor_visible;
-
-            let mut lines: Vec<Line> = Vec::new();
-            let mut spans: Vec<Span> = Vec::new();
-
-            for (byte_i, c) in text.char_indices() {
-                if c == '\n' {
-                    // Cursor sobre el salto de línea: bloque de un espacio
-                    if byte_i == cursor && show {
-                        spans.push(Span::styled(" ", theme.cursor));
-                    }
-                    lines.push(Line::from(std::mem::take(&mut spans)));
-                } else if byte_i == cursor && show {
-                    // Carácter bajo el cursor: fondo del tema de cursor
-                    spans.push(Span::styled(c.to_string(), theme.cursor));
-                } else {
-                    // Carácter normal de input
-                    spans.push(Span::styled(c.to_string(), theme.input_text));
-                }
-            }
-
-            // Cursor más allá del último byte → bloque lleno al final.
-            // Usamos highlight_symbol (azul claro) para que sea visible
-            // sobre el fondo oscuro sin necesitar un campo extra en Theme.
-            if cursor >= text.len() && show {
-                spans.push(Span::styled("█", theme.highlight_symbol));
-            }
-            lines.push(Line::from(spans));
-
+            let (lines, _) = build_input_lines(
+                &agente.terminal_input,
+                agente.cursor_pos,
+                input_inner_width,
+                theme,
+                app.cursor_visible, 
+            );
             Paragraph::new(Text::from(lines))
         } else {
             Paragraph::new("")
@@ -252,8 +234,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 Block::bordered()
                 .border_style(theme.border)
                 .title(Span::styled(" Input ", theme.title)),
-            )
-            .wrap(Wrap { trim: false }),
+            ),
             input_and_button[0],
         );
 
@@ -304,7 +285,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 ))
                     .block(ai_block)
                     .style(theme.ai_loading)
-                    .wrap(Wrap { trim: false })
+                    .wrap(Wrap { trim: true })
             } else if agente.ai_response.is_empty() {
                 Paragraph::new(format!(
                         " Sin análisis.\n\n Presioná {} → {} para analizar la salida del agente seleccionado.",
@@ -313,23 +294,24 @@ pub fn draw(f: &mut Frame, app: &App) {
                 ))
                     .block(ai_block)
                     .style(theme.help)
-                    .wrap(Wrap { trim: false })
+                    .wrap(Wrap { trim: true })
             } else if agente.ai_response.starts_with("[Error IA]") {
                 Paragraph::new(agente.ai_response.clone())
                     .block(ai_block)
                     .style(theme.error)
-                    .wrap(Wrap { trim: false })
+                    .wrap(Wrap { trim: true })
             } else {
-                // Sin .style() aquí: render_markdown ya estiliza cada Span.
+                // El texto de la IA ahora usa trim: true para evitar problemas de
+                // desalineación cuando el panel se achica.
                 Paragraph::new(render_markdown(&agente.ai_response, theme))
                     .block(ai_block)
-                    .wrap(Wrap { trim: false })
+                    .wrap(Wrap { trim: true })
             }
         } else {
             Paragraph::new(" Sin agente seleccionado.")
                 .block(ai_block)
                 .style(theme.help)
-                .wrap(Wrap { trim: false })
+                .wrap(Wrap { trim: true })
         };
 
         f.render_widget(ai_widget, chunks[2]);
@@ -337,7 +319,6 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     // ── POPUP: renombrar agente ───────────────────────────────────────────────
     if app.renaming {
-        // Overlay que oscurece el fondo (efecto de modal estándar en TUI)
         f.render_widget(
             Block::default().style(Style::default().bg(Color::DarkGray)),
             f.area(),
@@ -363,18 +344,16 @@ pub fn draw(f: &mut Frame, app: &App) {
         let alto_popup = lineas + 2;
 
         let area = centered_rect_abs(ancho_popup, alto_popup, f.area());
-        f.render_widget(Clear, area); // limpia el overlay antes del popup
+        f.render_widget(Clear, area);
 
         f.render_widget(
             Paragraph::new(nombre_actual)
             .block(
                 Block::bordered()
-                // Borde y título del tema; fondo oscuro propio del popup
                 .border_style(theme.border)
                 .title(Span::styled(titulo, theme.title))
                 .style(Style::default().bg(Color::Rgb(10, 12, 20))),
             )
-            // Texto del nombre en color input_text del tema
             .style(theme.input_text)
             .alignment(Alignment::Left)
             .wrap(Wrap { trim: false }),
@@ -387,7 +366,6 @@ pub fn draw(f: &mut Frame, app: &App) {
 // FUNCIONES AUXILIARES
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Rectángulo centrado con dimensiones exactas (en caracteres).
 fn centered_rect_abs(width: u16, height: u16, r: Rect) -> Rect {
     let safe_w = width.min(r.width.saturating_sub(2)).max(12);
     let safe_h = height.min(r.height.saturating_sub(2)).max(3);
@@ -407,8 +385,6 @@ fn centered_rect_abs(width: u16, height: u16, r: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
-/// Inserta `\n` cada `width` chars para forzar wrap en la lista de agentes.
-/// Necesario porque `List` de ratatui no hace wrap automático de items largos.
 fn wrap_text(text: &str, width: usize) -> String {
     if width == 0 {
         return text.to_string();
@@ -423,7 +399,6 @@ fn wrap_text(text: &str, width: usize) -> String {
     result
 }
 
-/// Convierte el string del config a algo legible en el hint.
 fn display_key(s: &str) -> String {
     let s = s.trim().to_lowercase();
     match s.as_str() {
@@ -436,7 +411,6 @@ fn display_key(s: &str) -> String {
         "tab" => "Tab".to_string(),
         "space" => "Space".to_string(),
         other if other.contains('+') => {
-            // ctrl+b → Ctrl+B, alt+enter → Alt+Enter
             other
                 .split('+')
                 .map(|part| {
@@ -455,4 +429,68 @@ fn display_key(s: &str) -> String {
         other if other.chars().count() == 1 => other.to_uppercase(),
         other => other.to_string(),
     }
+}
+
+fn build_input_lines(
+    text: &str,
+    cursor_pos: usize,
+    inner_width: usize,
+    theme: &crate::theme::Theme,
+    show_cursor: bool,
+) -> (Vec<Line<'static>>, usize) {
+    let inner_width = inner_width.max(3);
+    let cont_width = inner_width.saturating_sub(2); // "↪ " ocupa 2 columnas
+
+    let mut lines = Vec::new();
+    let mut spans: Vec<Span> = Vec::new();
+    let mut used = 0;
+    let mut is_cont = false;
+    let mut cursor_drawn = false;
+
+    for (byte_i, c) in text.char_indices() {
+        if c == '\n' {
+            if byte_i == cursor_pos && show_cursor && !cursor_drawn {
+                spans.push(Span::styled(" ", theme.cursor));
+                cursor_drawn = true;
+            }
+            lines.push(Line::from(std::mem::take(&mut spans)));
+            used = 0;
+            is_cont = false;
+            continue;
+        }
+
+        let cap = if is_cont { cont_width } else { inner_width };
+        if used >= cap {
+            lines.push(Line::from(std::mem::take(&mut spans)));
+            used = 0;
+            is_cont = true;
+            spans.push(Span::styled("↪ ", theme.help));
+        }
+
+        let is_cursor = byte_i == cursor_pos && show_cursor;
+        if is_cursor {
+            spans.push(Span::styled(c.to_string(), theme.cursor));
+            cursor_drawn = true;
+        } else {
+            spans.push(Span::styled(c.to_string(), theme.input_text));
+        }
+        used += 1;
+    }
+
+    // Cursor al final del texto
+    if show_cursor && !cursor_drawn {
+        let cap = if is_cont { cont_width } else { inner_width };
+        if used >= cap {
+            lines.push(Line::from(std::mem::take(&mut spans)));
+            spans.push(Span::styled("↪ ", theme.help));
+        }
+        spans.push(Span::styled("█", theme.highlight_symbol));
+    }
+
+    if !spans.is_empty() || lines.is_empty() {
+        lines.push(Line::from(spans));
+    }
+
+    let count = lines.len();
+    (lines, count)
 }
