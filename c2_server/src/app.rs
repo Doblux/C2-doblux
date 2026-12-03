@@ -1,11 +1,12 @@
 use std::{cell::Cell, vec};
 use ratatui::layout::Rect;
 
-use std::net::SocketAddr;
 use crate::agente::Agente;
 use crate::theme::Theme;
+use crate::conn::ConnId;
 use std::time::{Duration, Instant};
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 
 pub struct App {
     pub agentes: Vec<Agente>,
@@ -79,8 +80,13 @@ impl App {
         }
     }
 
-    pub fn add_agent(&mut self, addr: SocketAddr, stream: tokio::net::tcp::OwnedWriteHalf) {
+    pub fn add_agent(&mut self,
+        id: ConnId,
+        addr: SocketAddr,
+        stream: tokio::net::tcp::OwnedWriteHalf)
+        {
         let nuevo_agente = Agente {
+            id,
             ip: addr.to_string(),
             nombre: format!("Agente-{}", addr),
             backup_nombre: None,

@@ -1,7 +1,9 @@
 use tokio::io::AsyncWriteExt;
 use std::collections::VecDeque;
+use crate::conn::ConnId;
 
 pub struct Agente {
+    pub id: ConnId,
     pub ip: String,
     pub stream: tokio::net::tcp::OwnedWriteHalf,
     pub nombre: String,

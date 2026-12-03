@@ -67,9 +67,11 @@ async fn main() -> color_eyre::Result<()> {
     let (tx_input, mut rx_input) = mpsc::channel::<AppEvent>(32);
 
     // Servidor TCP en segundo plano
+    // max_connections limita cuántas conexiones simultáneas acepta el listener
+    const MAX_CONNECTIONS: usize = 64;
     tokio::spawn(async move {
         let addr = format!("0.0.0.0:{}", puerto);
-        if let Err(e) = conn::listen(&addr, tx_red).await {
+        if let Err(e) = conn::listen(&addr, tx_red, MAX_CONNECTIONS).await {
             eprintln!("Error en el servidor de red: {}", e);
         }
     });
@@ -103,18 +105,17 @@ async fn main() -> color_eyre::Result<()> {
             // ── EVENTOS DE RED ────────────────────────────────────────────────
             Some(evento_red) = rx_red.recv() => {
                 match evento_red {
-                    conn::ConnEvent::Connected(addr, stream) => {
-                        app.add_agent(addr, stream);
+                    conn::ConnEvent::Connected { id, peer, writer } => {
+                        app.add_agent(id, peer, writer);
                     }
-                    conn::ConnEvent::Disconnected(addr) => {
-                        if let Some(index) = app.agentes.iter().position(|a| a.ip == addr.to_string()) {
+                    conn::ConnEvent::Disconnected { id, peer } => {
+                        eprintln!("[conn] desconectado id={:?} peer={}", id, peer);
+                        if let Some(index) = app.agentes.iter().position(|a| a.id == id ) {
                             app.remove_agent(index);
                         }
                     }
-                    conn::ConnEvent::Output(addr, data) => {
-                        let addr_str = addr.to_string();
-                        if let Some(agente) = app.agentes.iter_mut().find(|a| a.ip == addr_str) {
-                            // Una sola llamada: maneja texto, binario y transiciones internamente.
+                    conn::ConnEvent::Output { id, data } => {
+                        if let Some(agente) = app.agentes.iter_mut().find(|a| a.id == id) {
                             agente.append_terminal_output(&data);
                         }
                     }
