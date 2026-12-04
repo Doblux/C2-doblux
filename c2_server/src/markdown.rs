@@ -3,17 +3,28 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 
-/// Convierte markdown a `Text` usando los colores de `Theme`.
-/// El `Text` devuelto ya trae un `Span` por tramo: no hay que pisarlo
-/// con `.style()` en el `Paragraph`.
-pub fn render_markdown(input: &str, theme: &Theme) -> Text<'static> {
+#[derive(Clone, Debug)]
+pub struct CodeBlockRange {
+    pub index: usize,
+    /// Índice de la primera línea lógica (antes del wrap) del bloque.
+    pub start_line: usize,
+    /// Índice exclusivo de la última línea lógica del bloque.
+    pub end_line: usize,
+}
+
+/// Devuelve el Text renderizado + los rangos de cada bloque de código.
+pub fn render_markdown_with_ranges(
+    input: &str,
+    theme: &Theme,
+    selected: Option<usize>,
+) -> (Text<'static>, Vec<CodeBlockRange>) {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
 
     let parser = Parser::new_ext(input, options);
-    let mut renderer = Renderer::new(theme);
+    let mut renderer = Renderer::new(theme, selected);
     for event in parser {
         renderer.handle(event);
     }
@@ -46,10 +57,16 @@ struct Renderer<'a> {
     table: Option<TableBuf>,
     skip_depth: u32,
     link_url: Vec<String>,
+    selected: Option<usize>,
+    code_block_index: usize,            // contador de bloques encontrados
+    current_block_start: Option<usize>, // línea lógica de inicio
+    ranges: Vec<CodeBlockRange>,
+    // Cuando estamos dentro de un bloque seleccionado, forzamos el estilo
+    force_selected_style: bool,
 }
 
 impl<'a> Renderer<'a> {
-    fn new(theme: &'a Theme) -> Self {
+    fn new(theme: &'a Theme, selected: Option<usize>) -> Self {
         Self {
             theme,
             lines: Vec::new(),
@@ -66,6 +83,11 @@ impl<'a> Renderer<'a> {
             table: None,
             skip_depth: 0,
             link_url: Vec::new(),
+            selected,
+            code_block_index: 0,
+            current_block_start: None,
+            ranges: Vec::new(),
+            force_selected_style: false,
         }
     }
 
@@ -267,6 +289,8 @@ impl<'a> Renderer<'a> {
                 lang.push(ch);
             }
         }
+        self.current_block_start = Some(self.lines.len());
+        self.force_selected_style = self.selected == Some(self.code_block_index);
         if self.in_cell {
             self.in_code = true;
             if !lang.is_empty() {
@@ -283,7 +307,13 @@ impl<'a> Renderer<'a> {
             open.push(' ');
             open.push_str(&lang);
         }
-        self.lines.push(Line::from(Span::styled(open, self.theme.help)));
+        let open_style = if self.force_selected_style {
+            self.theme.code_selected
+        } else {
+            self.theme.help
+        };
+        self.lines
+            .push(Line::from(Span::styled(open, open_style)));
     }
 
     fn end_code(&mut self) {
@@ -294,7 +324,23 @@ impl<'a> Renderer<'a> {
         if !self.spans.is_empty() {
             self.flush_line();
         }
-        self.lines.push(Line::from(Span::styled("  └", self.theme.help)));
+        let close_style = if self.force_selected_style {
+            self.theme.code_selected
+        } else {
+            self.theme.help
+        };
+        self.lines
+            .push(Line::from(Span::styled("  └", close_style)));
+        if let Some(start) = self.current_block_start.take() {
+            let end = self.lines.len(); // ya incluye la línea "  └"
+            self.ranges.push(CodeBlockRange {
+                index: self.code_block_index,
+                start_line: start,
+                end_line: end,
+            });
+            self.code_block_index += 1;
+        }
+        self.force_selected_style = false;
         self.in_code = false;
         if self.lists.is_empty() {
             self.push_blank();
@@ -326,7 +372,8 @@ impl<'a> Renderer<'a> {
             None => false,
         };
         if !same {
-            self.spans.push(Span::styled(format!(" ({url})"), self.theme.help));
+            self.spans
+                .push(Span::styled(format!(" ({url})"), self.theme.help));
         }
     }
 
@@ -339,7 +386,11 @@ impl<'a> Renderer<'a> {
             return;
         }
         let mark = if checked { "[x] " } else { "[ ] " };
-        let style = if checked { self.theme.success } else { self.style() };
+        let style = if checked {
+            self.theme.success
+        } else {
+            self.style()
+        };
         self.write_plain(mark, style);
     }
 
@@ -381,7 +432,8 @@ impl<'a> Renderer<'a> {
         self.flush_line();
         let mut line = self.continuation_prefix();
         line.push_str("────────");
-        self.lines.push(Line::from(Span::styled(line, self.theme.help)));
+        self.lines
+            .push(Line::from(Span::styled(line, self.theme.help)));
     }
 
     fn write_text(&mut self, text: &str) {
@@ -401,7 +453,8 @@ impl<'a> Renderer<'a> {
             return;
         }
         self.ensure_prefix();
-        self.spans.push(Span::styled(text.to_string(), self.style()));
+        self.spans
+            .push(Span::styled(text.to_string(), self.style()));
     }
 
     fn write_inline_code(&mut self, code: &str) {
@@ -427,7 +480,8 @@ impl<'a> Renderer<'a> {
             return;
         }
         self.ensure_prefix();
-        self.spans.push(Span::styled(format!("`{flat}`"), self.theme.help_key));
+        self.spans
+            .push(Span::styled(format!("`{flat}`"), self.theme.help_key));
     }
 
     fn write_html(&mut self, html: &str) {
@@ -450,6 +504,11 @@ impl<'a> Renderer<'a> {
     }
 
     fn write_code_chunk(&mut self, text: &str) {
+        let border_style = if self.force_selected_style {
+            self.theme.code_selected
+        } else {
+            self.theme.help
+        };
         let bytes = text.as_bytes();
         let mut start = 0;
         let mut i = 0;
@@ -459,7 +518,7 @@ impl<'a> Renderer<'a> {
             if is_cr || is_lf {
                 self.write_code_piece(&text[start..i]);
                 if self.spans.is_empty() {
-                    self.spans.push(Span::styled("  │ ", self.theme.help));
+                    self.spans.push(Span::styled("  │ ", border_style));
                 }
                 self.flush_line();
                 if is_cr && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
@@ -478,10 +537,11 @@ impl<'a> Renderer<'a> {
         if piece.is_empty() {
             return;
         }
+        let style = self.style();
         if self.spans.is_empty() {
-            self.spans.push(Span::styled("  │ ", self.theme.help));
+            self.spans.push(Span::styled("  │ ", style));
         }
-        self.spans.push(Span::styled(piece.to_string(), self.theme.help_key));
+        self.spans.push(Span::styled(piece.to_string(), style));
     }
 
     fn commit_cell(&mut self) {
@@ -531,7 +591,11 @@ impl<'a> Renderer<'a> {
         r = 0;
         while r < table.rows.len() {
             let header = r < table.header_rows;
-            let style = if header { self.theme.title } else { self.theme.ai_text };
+            let style = if header {
+                self.theme.title
+            } else {
+                self.theme.ai_text
+            };
             self.lines.push(Line::from(Span::styled(
                 join_cells(&table.rows[r], &widths, " │ "),
                 style,
@@ -642,6 +706,9 @@ impl<'a> Renderer<'a> {
     }
 
     fn style(&self) -> Style {
+        if self.force_selected_style {
+            return self.theme.code_selected;
+        }
         if let Some(style) = self.style_stack.last() {
             return *style;
         }
@@ -676,7 +743,7 @@ impl<'a> Renderer<'a> {
         self.lines.push(Line::default());
     }
 
-    fn finish(mut self) -> Text<'static> {
+    fn finish(mut self) -> (Text<'static>, Vec<CodeBlockRange>) {
         if self.pending_marker {
             self.emit_marker(None);
         }
@@ -688,10 +755,12 @@ impl<'a> Renderer<'a> {
         while self.lines.last().is_some_and(|line| line.spans.is_empty()) {
             self.lines.pop();
         }
-        if self.lines.is_empty() {
-            return Text::default();
-        }
-        Text::from(self.lines)
+        let text = if self.lines.is_empty() {
+            Text::default()
+        } else {
+            Text::from(self.lines)
+        };
+        (text, self.ranges)
     }
 }
 

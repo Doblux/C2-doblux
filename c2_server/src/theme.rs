@@ -18,6 +18,7 @@ pub struct Theme {
     pub success: Style,
     pub button: Style,
     pub banner: Style,
+    pub code_selected: Style,
 }
 
 impl Theme {
@@ -39,6 +40,7 @@ impl Theme {
             success: Style::default().fg(Color::Rgb(120, 220, 150)),
             button: Style::default().fg(Color::Rgb(100, 200, 255)).add_modifier(Modifier::BOLD),
             banner: Style::default().fg(Color::Rgb(100, 180, 255)),
+            code_selected: Style::default().bg(Color::Rgb(55, 65, 90)).fg(Color::Rgb(230, 235, 255)),
         }
     }
 
@@ -60,6 +62,7 @@ impl Theme {
             success: Style::default().fg(Color::Rgb(80, 250, 123)),
             button: Style::default().fg(Color::Rgb(255, 121, 198)).add_modifier(Modifier::BOLD),
             banner: Style::default().fg(Color::Rgb(189, 147, 249)),
+            code_selected: Style::default().bg(Color::Rgb(68, 71, 90)).fg(Color::Rgb(248, 248, 242)),
         }
     }
 
@@ -81,6 +84,7 @@ impl Theme {
             success: Style::default().fg(Color::Rgb(163, 190, 140)),
             button: Style::default().fg(Color::Rgb(136, 192, 208)).add_modifier(Modifier::BOLD),
             banner: Style::default().fg(Color::Rgb(136, 192, 208)),
+            code_selected: Style::default().bg(Color::Rgb(67, 76, 94)).fg(Color::Rgb(236, 239, 244)),
         }
     }
 
@@ -102,6 +106,7 @@ impl Theme {
             success: Style::default().fg(Color::Rgb(184, 187, 38)),
             button: Style::default().fg(Color::Rgb(131, 165, 152)).add_modifier(Modifier::BOLD),
             banner: Style::default().fg(Color::Rgb(250, 189, 47)),
+            code_selected: Style::default().bg(Color::Rgb(60, 56, 54)).fg(Color::Rgb(235, 219, 178)),
         }
     }
 
@@ -123,6 +128,7 @@ impl Theme {
             success: Style::default().fg(Color::Rgb(30, 120, 30)),
             button: Style::default().fg(Color::Rgb(30, 100, 200)).add_modifier(Modifier::BOLD),
             banner: Style::default().fg(Color::Rgb(30, 100, 200)),
+            code_selected: Style::default().bg(Color::Rgb(210, 220, 240)).fg(Color::Rgb(20, 30, 50)),
         }
     }
 

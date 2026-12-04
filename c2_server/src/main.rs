@@ -1,19 +1,21 @@
-mod app;
-mod ui;
-mod conn;
 mod agente;
 mod ai_agent;
-mod theme;
-mod markdown;
+mod app;
 mod config;
-use ratatui::{prelude::*, crossterm::event};
+mod conn;
+mod markdown;
+mod theme;
+mod ui;
+
+use agente::NO_CODE_SELECTION;
+use ai_agent::{AiAgent, AiEvent};
 use app::App;
-use tokio::sync::mpsc;
+use config::{load_config, Action, Keymap};
+use ratatui::{crossterm::event, prelude::*};
 use std::env;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio::time::{interval, MissedTickBehavior};
-use ai_agent::{AiAgent, AiEvent};
-use config::{load_config, Keymap, Action};
 
 /// Evento de entrada unificado: teclado o ratón.
 enum AppEvent {
@@ -70,29 +72,34 @@ async fn main() -> color_eyre::Result<()> {
     const MAX_CONNECTIONS: usize = 64;
     tokio::spawn(async move {
         let addr = format!("0.0.0.0:{}", puerto);
-        if let Err(e) = conn::listen(&addr, tx_red, MAX_CONNECTIONS, Some(std::time::Duration::from_secs(300))).await {
+        if let Err(e) = conn::listen(
+            &addr,
+            tx_red,
+            MAX_CONNECTIONS,
+            Some(std::time::Duration::from_secs(300)),
+        )
+        .await
+        {
             eprintln!("Error en el servidor de red: {}", e);
         }
     });
 
     // Hilo de entrada: captura teclas Y eventos de ratón
-    std::thread::spawn(move || {
-        loop {
-            match event::read() {
-                Ok(event::Event::Key(key)) => {
-                    if key.kind == event::KeyEventKind::Press {
-                        if tx_input.blocking_send(AppEvent::Key(key)).is_err() {
-                            break;
-                        }
-                    }
-                }
-                Ok(event::Event::Mouse(mouse)) => {
-                    if tx_input.blocking_send(AppEvent::Mouse(mouse)).is_err() {
+    std::thread::spawn(move || loop {
+        match event::read() {
+            Ok(event::Event::Key(key)) => {
+                if key.kind == event::KeyEventKind::Press {
+                    if tx_input.blocking_send(AppEvent::Key(key)).is_err() {
                         break;
                     }
                 }
-                _ => {}
             }
+            Ok(event::Event::Mouse(mouse)) => {
+                if tx_input.blocking_send(AppEvent::Mouse(mouse)).is_err() {
+                    break;
+                }
+            }
+            _ => {}
         }
     });
 
@@ -198,8 +205,25 @@ async fn main() -> color_eyre::Result<()> {
                                 }
                             }
 
-                            // ── Click izquierdo (botón Enviar) ────────────────
+                            // ── Hover: selección de bloque de código ──────────
+                            event::MouseEventKind::Moved => {
+                                if app.show_ai_panel && !app.renaming {
+                                    let hit = app.hit_test_code_block(mouse.column, mouse.row);
+                                    if let Some(agente) = app.current_agent_mut() {
+                                        if let Some(idx) = hit {
+                                            if agente.ai_code_selection != idx {
+                                                agente.set_code_selection(idx);
+                                            }
+                                        } else if agente.ai_code_selection != NO_CODE_SELECTION {
+                                            agente.clear_code_selection();
+                                        }
+                                    }
+                                }
+                            }
+
+                            // ── Click izquierdo ───────────────────────────────
                             event::MouseEventKind::Down(event::MouseButton::Left) => {
+                                // 1. Botón Enviar
                                 if !app.agentes.is_empty() && !app.renaming && !app.ctrl_b_prefix {
                                     if let Some(rect) = app.send_button_rect.get() {
                                         let dentro_del_boton = mouse.column >= rect.x
@@ -216,6 +240,35 @@ async fn main() -> color_eyre::Result<()> {
                                                 }
                                             }
                                             app.force_cursor_visible();
+                                        }
+                                    }
+                                }
+
+                                // 2. Click sobre bloque de código del panel IA
+                                if app.show_ai_panel && !app.renaming {
+                                    if let Some(idx) = app.hit_test_code_block(mouse.column, mouse.row) {
+                                        let code_opt = app
+                                            .current_agent()
+                                            .and_then(|a| a.ai_code_blocks.get(idx).cloned());
+
+                                        if let Some(code) = code_opt {
+                                            let copy_result = app.copy_to_clipboard(&code);
+
+                                            if let Some(agente) = app.current_agent_mut() {
+                                                match copy_result {
+                                                    Ok(()) => {
+                                                        let n = code.chars().count();
+                                                        agente.set_clipboard_feedback(format!(
+                                                            "✓ Copiado al portapapeles ({n} chars)"
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        agente.set_clipboard_feedback(format!(
+                                                            "✗ {e}"
+                                                        ));
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -302,6 +355,7 @@ async fn main() -> color_eyre::Result<()> {
                                         if let Some(ag) = app.current_agent_mut() {
                                             ag.ai_loading = true;
                                             ag.ai_response = String::from("Analizando...");
+                                            ag.clear_clipboard_feedback();
                                         }
 
                                         ai_agent.request_analysis(tx_ai.clone(), id, ip, nombre, &output);

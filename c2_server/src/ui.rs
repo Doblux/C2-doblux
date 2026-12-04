@@ -1,7 +1,9 @@
-use ratatui::{prelude::*, widgets::*};
-use crate::app::App;
-use crate::markdown::render_markdown;
+use crate::agente::NO_CODE_SELECTION;
+use crate::app::{App, VisualCodeBlock};
+use crate::markdown::{render_markdown_with_ranges, CodeBlockRange};
 use crate::theme::Theme;
+use ratatui::{prelude::*, widgets::*};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // SCROLL HELPERS
 // ─────────────────────────────────────────────────────────────────────────────
@@ -26,8 +28,59 @@ pub(crate) fn compute_max_scroll(text: &str, rect: Rect) -> u16 {
                     .unwrap_or(u16::MAX / 2)
             }
         })
-    .fold(0u16, |acc, l| acc.saturating_add(l));
+        .fold(0u16, |acc, l| acc.saturating_add(l));
     total_lines.saturating_sub(inner_height)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AI CODE BLOCK LAYOUT HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Calcula cuántas filas visuales ocupa una línea lógica con el mismo
+/// algoritmo que ratatui usa para Wrap { trim: true }.
+fn visual_height(line: &str, width: usize) -> u16 {
+    if width == 0 {
+        return 1;
+    }
+    let len = line.chars().count();
+    if len == 0 {
+        return 1;
+    }
+    ((len + width - 1) / width) as u16
+}
+
+/// Convierte rangos lógicos (antes del wrap) en rangos visuales (después del wrap).
+fn logical_to_visual(
+    text: &Text,
+    ranges: &[CodeBlockRange],
+    inner_width: usize,
+) -> Vec<VisualCodeBlock> {
+    // Pre-calculamos la fila visual de inicio de cada línea lógica
+    let mut visual_starts = Vec::with_capacity(text.lines.len() + 1);
+    let mut acc: u16 = 0;
+    for line in &text.lines {
+        visual_starts.push(acc);
+        // Concatenamos el contenido de los spans para medir longitud
+        let content: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        acc = acc.saturating_add(visual_height(&content, inner_width));
+    }
+    visual_starts.push(acc); // end sentinel
+
+    ranges
+        .iter()
+        .filter_map(|r| {
+            if r.start_line >= visual_starts.len() - 1 {
+                return None;
+            }
+            let start = visual_starts[r.start_line];
+            let end = visual_starts.get(r.end_line).copied().unwrap_or(acc);
+            Some(VisualCodeBlock {
+                index: r.index,
+                start_row: start,
+                end_row: end,
+            })
+        })
+        .collect()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -52,6 +105,8 @@ fn spinner_char() -> &'static str {
 pub fn draw(f: &mut Frame, app: &App) {
     let theme = &app.theme;
     app.send_button_rect.set(None);
+    app.ai_panel_rect.set(None);
+    app.ai_code_layout.set(Vec::new());
 
     // ── Layout principal ──────────────────────────────────────────────────────
     let chunks = if app.show_ai_panel {
@@ -60,12 +115,9 @@ pub fn draw(f: &mut Frame, app: &App) {
             Constraint::Percentage(52),
             Constraint::Percentage(30),
         ])
-            .split(f.area())
+        .split(f.area())
     } else {
-        Layout::horizontal([
-            Constraint::Percentage(20),
-            Constraint::Percentage(80),
-        ])
+        Layout::horizontal([Constraint::Percentage(20), Constraint::Percentage(80)])
             .split(f.area())
     };
 
@@ -81,8 +133,8 @@ pub fn draw(f: &mut Frame, app: &App) {
     let agentes_list = List::new(items)
         .block(
             Block::bordered()
-            .border_style(theme.border)
-            .title(Span::styled(" Agentes ", theme.title)),
+                .border_style(theme.border)
+                .title(Span::styled(" Agentes ", theme.title)),
         )
         .highlight_style(theme.highlight)
         .highlight_symbol("> ");
@@ -98,14 +150,14 @@ pub fn draw(f: &mut Frame, app: &App) {
         // Sin agentes: banner de bienvenida
         f.render_widget(
             Paragraph::new(app.current_terminal_output())
-            .block(
-                Block::bordered()
-                .border_style(theme.border)
-                .title(Span::styled(" Terminal ", theme.title)),
-            )
-            .style(theme.banner)
-            .alignment(Alignment::Center)
-            .wrap(Wrap { trim: false }),
+                .block(
+                    Block::bordered()
+                        .border_style(theme.border)
+                        .title(Span::styled(" Terminal ", theme.title)),
+                )
+                .style(theme.banner)
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: false }),
             chunks[1],
         );
     } else {
@@ -119,22 +171,22 @@ pub fn draw(f: &mut Frame, app: &App) {
         // ── Altura dinámica del input (basada en líneas VISUALES) ─────────────
         let (_, input_lines_count) = app
             .current_agent()
-            .map(|a| build_input_lines(
-                &a.terminal_input,
-                a.cursor_pos,
-                input_inner_width,
-                theme,
-                false, 
-            ))
+            .map(|a| {
+                build_input_lines(
+                    &a.terminal_input,
+                    a.cursor_pos,
+                    input_inner_width,
+                    theme,
+                    false,
+                )
+            })
             .unwrap_or((vec![], 1));
 
         let input_height = (input_lines_count as u16 + 2).clamp(3, 10);
 
-        let center_chunks = Layout::vertical([
-            Constraint::Min(0),
-            Constraint::Length(input_height),
-        ])
-            .split(chunks[1]);
+        let center_chunks =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(input_height)])
+                .split(chunks[1]);
 
         app.output_rect.set(Some(center_chunks[0]));
 
@@ -171,7 +223,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             } else {
                 agente.scroll_offset
             };
-            
+
             let lines: Vec<Line> = agente
                 .terminal_output
                 .split('\n')
@@ -203,8 +255,8 @@ pub fn draw(f: &mut Frame, app: &App) {
             Paragraph::new(app.current_terminal_output())
                 .block(
                     Block::bordered()
-                    .border_style(theme.border)
-                    .title(Span::styled(" Terminal ", theme.title)),
+                        .border_style(theme.border)
+                        .title(Span::styled(" Terminal ", theme.title)),
                 )
                 .style(theme.banner)
                 .alignment(Alignment::Center)
@@ -213,11 +265,9 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_widget(terminal_widget, center_chunks[0]);
 
         // ── Sub-layout inferior: input + botón ────────────────────────────────
-        let input_and_button = Layout::horizontal([
-            Constraint::Min(10),
-            Constraint::Length(12),
-        ])
-            .split(center_chunks[1]);
+        let input_and_button =
+            Layout::horizontal([Constraint::Min(10), Constraint::Length(12)])
+                .split(center_chunks[1]);
 
         app.send_button_rect.set(Some(input_and_button[1]));
 
@@ -228,7 +278,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 agente.cursor_pos,
                 input_inner_width,
                 theme,
-                app.cursor_visible, 
+                app.cursor_visible,
             );
             Paragraph::new(Text::from(lines))
         } else {
@@ -236,11 +286,10 @@ pub fn draw(f: &mut Frame, app: &App) {
         };
 
         f.render_widget(
-            input_widget
-            .block(
+            input_widget.block(
                 Block::bordered()
-                .border_style(theme.border)
-                .title(Span::styled(" Input ", theme.title)),
+                    .border_style(theme.border)
+                    .title(Span::styled(" Input ", theme.title)),
             ),
             input_and_button[0],
         );
@@ -248,18 +297,21 @@ pub fn draw(f: &mut Frame, app: &App) {
         // ── Botón Enviar ──────────────────────────────────────────────────────
         f.render_widget(
             Paragraph::new(Span::styled(" Enviar ", theme.button))
-            .block(
-                Block::bordered()
-                .border_style(theme.border)
-                .title(Span::styled(" Acción ", theme.title)),
-            )
-            .alignment(Alignment::Center),
+                .block(
+                    Block::bordered()
+                        .border_style(theme.border)
+                        .title(Span::styled(" Acción ", theme.title)),
+                )
+                .alignment(Alignment::Center),
             input_and_button[1],
         );
     }
 
     // ── PANEL DERECHO: IA ─────────────────────────────────────────────────────
     if app.show_ai_panel {
+        let ai_area = chunks[2];
+        app.ai_panel_rect.set(Some(ai_area));
+
         let ai_loading = app.current_agent().map(|a| a.ai_loading).unwrap_or(false);
 
         let (title_style, border_style) = if ai_loading {
@@ -280,48 +332,85 @@ pub fn draw(f: &mut Frame, app: &App) {
 
         let ai_widget = if let Some(agente) = app.current_agent() {
             if agente.ai_loading {
+                app.ai_code_layout.set(Vec::new());
                 let preview = if agente.ai_response.is_empty() {
                     String::new()
                 } else {
                     format!("\n\n── Análisis anterior ──\n{}", agente.ai_response)
                 };
                 Paragraph::new(format!(
-                        "{} Analizando salida del agente...{}",
-                        spinner_char(),
-                        preview
+                    "{} Analizando salida del agente...{}",
+                    spinner_char(),
+                    preview
                 ))
-                    .block(ai_block)
-                    .style(theme.ai_loading)
-                    .wrap(Wrap { trim: true })
+                .block(ai_block)
+                .style(theme.ai_loading)
+                .wrap(Wrap { trim: true })
             } else if agente.ai_response.is_empty() {
+                app.ai_code_layout.set(Vec::new());
                 Paragraph::new(format!(
-                        " Sin análisis.\n\n Presioná {} → {} para analizar la salida del agente seleccionado.",
-                        display_key(&app.key_prefix),
-                        display_key(&app.key_analyze),
+                    " Sin análisis.\n\n Presioná {} → {} para analizar la salida del agente seleccionado.",
+                    display_key(&app.key_prefix),
+                    display_key(&app.key_analyze),
                 ))
-                    .block(ai_block)
-                    .style(theme.help)
-                    .wrap(Wrap { trim: true })
+                .block(ai_block)
+                .style(theme.help)
+                .wrap(Wrap { trim: true })
             } else if agente.ai_response.starts_with("[Error IA]") {
+                app.ai_code_layout.set(Vec::new());
                 Paragraph::new(agente.ai_response.clone())
                     .block(ai_block)
                     .style(theme.error)
                     .wrap(Wrap { trim: true })
             } else {
-                // El texto de la IA ahora usa trim: true para evitar problemas de
-                // desalineación cuando el panel se achica.
-                Paragraph::new(render_markdown(&agente.ai_response, theme))
+                // Respuesta normal con markdown
+                let selected = if agente.ai_code_selection == NO_CODE_SELECTION {
+                    None
+                } else {
+                    Some(agente.ai_code_selection)
+                };
+
+                let (md_text, ranges) =
+                    render_markdown_with_ranges(&agente.ai_response, theme, selected);
+
+                let inner_width = ai_area.width.saturating_sub(2) as usize;
+                let visual = logical_to_visual(&md_text, &ranges, inner_width);
+                app.ai_code_layout.set(visual);
+
+                // Feedback de clipboard arriba del análisis, si hay.
+                let ai_body = if let Some(ref fb) = agente.ai_clipboard_feedback {
+                    let style = if fb.starts_with('✗') {
+                        theme.error
+                    } else {
+                        theme.success
+                    };
+                    let mut lines = vec![
+                        Line::from(Span::styled(fb.clone(), style)),
+                        Line::from(""),
+                    ];
+                    lines.extend(md_text.lines);
+                    Text::from(lines)
+                } else {
+                    md_text
+                };
+
+                Paragraph::new(ai_body)
                     .block(ai_block)
                     .wrap(Wrap { trim: true })
             }
         } else {
+            app.ai_panel_rect.set(None);
+            app.ai_code_layout.set(Vec::new());
             Paragraph::new(" Sin agente seleccionado.")
                 .block(ai_block)
                 .style(theme.help)
                 .wrap(Wrap { trim: true })
         };
 
-        f.render_widget(ai_widget, chunks[2]);
+        f.render_widget(ai_widget, ai_area);
+    } else {
+        app.ai_panel_rect.set(None);
+        app.ai_code_layout.set(Vec::new());
     }
 
     // ── POPUP: renombrar agente ───────────────────────────────────────────────
@@ -336,11 +425,11 @@ pub fn draw(f: &mut Frame, app: &App) {
             .map(|a| format!("{}_", a.nombre))
             .unwrap_or_default();
 
-        let titulo      = " Renombrar Agente (Enter: guardar, Esc: cancelar) ";
-        let ancho_max   = (f.area().width as f32 * 0.8) as u16;
+        let titulo = " Renombrar Agente (Enter: guardar, Esc: cancelar) ";
+        let ancho_max = (f.area().width as f32 * 0.8) as u16;
         let ancho_titulo = titulo.len() as u16 + 4;
-        let ancho_texto  = nombre_actual.len() as u16 + 4;
-        let ancho_popup  = ancho_texto.max(ancho_titulo).min(ancho_max);
+        let ancho_texto = nombre_actual.len() as u16 + 4;
+        let ancho_popup = ancho_texto.max(ancho_titulo).min(ancho_max);
 
         let ancho_interno = ancho_popup.saturating_sub(2);
         let lineas = if ancho_interno > 0 {
@@ -355,15 +444,15 @@ pub fn draw(f: &mut Frame, app: &App) {
 
         f.render_widget(
             Paragraph::new(nombre_actual)
-            .block(
-                Block::bordered()
-                .border_style(theme.border)
-                .title(Span::styled(titulo, theme.title))
-                .style(Style::default().bg(Color::Rgb(10, 12, 20))),
-            )
-            .style(theme.input_text)
-            .alignment(Alignment::Left)
-            .wrap(Wrap { trim: false }),
+                .block(
+                    Block::bordered()
+                        .border_style(theme.border)
+                        .title(Span::styled(titulo, theme.title))
+                        .style(Style::default().bg(Color::Rgb(10, 12, 20))),
+                )
+                .style(theme.input_text)
+                .alignment(Alignment::Left)
+                .wrap(Wrap { trim: false }),
             area,
         );
     }
@@ -382,14 +471,14 @@ fn centered_rect_abs(width: u16, height: u16, r: Rect) -> Rect {
         Constraint::Length(safe_h),
         Constraint::Fill(1),
     ])
-        .split(r);
+    .split(r);
 
     Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(safe_w),
         Constraint::Fill(1),
     ])
-        .split(vertical[1])[1]
+    .split(vertical[1])[1]
 }
 
 fn wrap_text(text: &str, width: usize) -> String {
@@ -417,22 +506,20 @@ fn display_key(s: &str) -> String {
         "enter" | "return" => "Enter".to_string(),
         "tab" => "Tab".to_string(),
         "space" => "Space".to_string(),
-        other if other.contains('+') => {
-            other
-                .split('+')
-                .map(|part| {
-                    let p = part.trim();
-                    match p {
-                        "ctrl" | "control" => "Ctrl".to_string(),
-                        "alt" => "Alt".to_string(),
-                        "shift" => "Shift".to_string(),
-                        c if c.len() == 1 => c.to_uppercase(),
-                        _ => p.to_string(),
-                    }
-                })
+        other if other.contains('+') => other
+            .split('+')
+            .map(|part| {
+                let p = part.trim();
+                match p {
+                    "ctrl" | "control" => "Ctrl".to_string(),
+                    "alt" => "Alt".to_string(),
+                    "shift" => "Shift".to_string(),
+                    c if c.len() == 1 => c.to_uppercase(),
+                    _ => p.to_string(),
+                }
+            })
             .collect::<Vec<_>>()
-                .join("+")
-        }
+            .join("+"),
         other if other.chars().count() == 1 => other.to_uppercase(),
         other => other.to_string(),
     }
@@ -547,10 +634,12 @@ fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
         return Line::from(Span::styled(line.to_string(), theme.help));
     }
 
-
     // ── 2. Detección de `find` (rutas absolutas solas) ────────────────────
     let trimmed = line.trim();
-    if !trimmed.is_empty() && !trimmed.contains(' ') && (trimmed.starts_with('/') || trimmed.starts_with("./")) {
+    if !trimmed.is_empty()
+        && !trimmed.contains(' ')
+        && (trimmed.starts_with('/') || trimmed.starts_with("./"))
+    {
         // Es una ruta (ej. salida de `find`)
         if trimmed.starts_with("/usr/bin/")
             || trimmed.starts_with("/usr/sbin/")
@@ -579,11 +668,14 @@ fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
     }
 
     let first_token = tokens.first().map(|t| t.trim()).unwrap_or("");
-    
+
     // Heurística para ver si es una línea de `ls -l`
     let is_ls_lah = first_token.len() >= 10
         && (first_token.starts_with('d') || first_token.starts_with('-') || first_token.starts_with('l'))
-        && first_token.chars().skip(1).all(|c| c.is_ascii_alphabetic() || c == '-');
+        && first_token
+            .chars()
+            .skip(1)
+            .all(|c| c.is_ascii_alphabetic() || c == '-');
 
     if is_ls_lah {
         let chars: Vec<char> = first_token.chars().collect();

@@ -1,12 +1,20 @@
-use std::{cell::Cell, vec};
 use ratatui::layout::Rect;
+use std::{cell::Cell, vec};
 
 use crate::agente::Agente;
-use crate::theme::Theme;
 use crate::conn::ConnId;
-use std::time::{Duration, Instant};
+use crate::theme::Theme;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+/// Rango visual (después del wrap) de un bloque de código dentro del panel IA.
+#[derive(Clone, Debug)]
+pub struct VisualCodeBlock {
+    pub index: usize,   // índice en agente.ai_code_blocks
+    pub start_row: u16, // fila relativa al interior del panel (0 = primera línea visible)
+    pub end_row: u16,   // exclusiva
+}
 
 pub struct App {
     pub agentes: Vec<Agente>,
@@ -35,6 +43,14 @@ pub struct App {
     pub key_theme: String,
     pub key_select_prev: String,
     pub key_select_next: String,
+
+    pub ai_panel_rect: Cell<Option<Rect>>,
+    pub ai_code_layout: Cell<Vec<VisualCodeBlock>>,
+
+    /// Instancia única del portapapeles. Se mantiene viva toda la vida de la app
+    /// para que en Linux (X11/Wayland) el clipboard manager alcance a leer el
+    /// contenido antes de que se dropee el objeto.
+    pub clipboard: Option<arboard::Clipboard>,
 }
 
 impl App {
@@ -51,9 +67,22 @@ impl App {
     [*] ESTADO: ESCUCHANDO EN EL PUERTO {}
     [*] MÓDULO: C2 DOBLUX v0.1
     [*] ESPERANDO CONEXIONES DE AGENTES...
-    "#, puerto);
+    "#,
+            puerto
+        );
 
         let themes = Theme::all();
+
+        // Intentamos inicializar el clipboard una sola vez.
+        // Si falla (sin DISPLAY, sin wl-clipboard, etc.) dejamos None y
+        // el click solo avisará en el panel IA.
+        let clipboard = match arboard::Clipboard::new() {
+            Ok(cb) => Some(cb),
+            Err(e) => {
+                eprintln!("[clipboard] No se pudo inicializar: {e}");
+                None
+            }
+        };
 
         Self {
             agentes: vec![],
@@ -77,6 +106,9 @@ impl App {
             key_theme: "t".to_string(),
             key_select_prev: "up".to_string(),
             key_select_next: "down".to_string(),
+            ai_panel_rect: Cell::new(None),
+            ai_code_layout: Cell::new(Vec::new()),
+            clipboard,
         }
     }
 
@@ -102,6 +134,9 @@ impl App {
             binary_mode: false,
             history: VecDeque::new(),
             history_index: 0,
+            ai_code_blocks: Vec::new(),
+            ai_code_selection: usize::MAX,
+            ai_clipboard_feedback: None,
         };
         self.agentes.push(nuevo_agente);
     }
@@ -119,6 +154,9 @@ impl App {
 
     pub fn apply_ai_response(&mut self, id: ConnId, text: String) {
         if let Some(agente) = self.agentes.iter_mut().find(|a| a.id == id) {
+            agente.ai_code_blocks = Agente::extract_code_blocks(&text);
+            agente.ai_code_selection = usize::MAX;
+            agente.ai_clipboard_feedback = None;
             agente.ai_response = text;
             agente.ai_loading = false;
         } else {
@@ -128,10 +166,48 @@ impl App {
 
     pub fn apply_ai_error(&mut self, id: ConnId, err: String) {
         if let Some(agente) = self.agentes.iter_mut().find(|a| a.id == id) {
+            agente.ai_code_blocks.clear();
+            agente.ai_code_selection = usize::MAX;
+            agente.ai_clipboard_feedback = None;
             agente.ai_response = format!("[Error IA] {err}");
             agente.ai_loading = false;
         } else {
             eprintln!("[IA] Error tardío ignorado: {id} ya no está conectado ({err})");
+        }
+    }
+
+    /// Hit-test: devuelve el índice del bloque bajo (col, row) o None.
+    /// `row` y `col` son coordenadas absolutas de la pantalla.
+    pub fn hit_test_code_block(&self, col: u16, row: u16) -> Option<usize> {
+        let rect = self.ai_panel_rect.get()?;
+        // Interior del Block (borde de 1 celda)
+        let inner_x = rect.x.saturating_add(1);
+        let inner_y = rect.y.saturating_add(1);
+        let inner_w = rect.width.saturating_sub(2);
+        let inner_h = rect.height.saturating_sub(2);
+
+        if col < inner_x || col >= inner_x + inner_w || row < inner_y || row >= inner_y + inner_h {
+            return None;
+        }
+
+        let rel_row = row - inner_y;
+        let layout = self.ai_code_layout.take();
+        let result = layout
+            .iter()
+            .find(|b| rel_row >= b.start_row && rel_row < b.end_row)
+            .map(|b| b.index);
+        self.ai_code_layout.set(layout); // restauramos
+        result
+    }
+
+    /// Copia `text` al portapapeles usando la instancia persistente.
+    /// Devuelve Ok(()) o un mensaje de error listo para mostrar en la UI.
+    pub fn copy_to_clipboard(&mut self, text: &str) -> Result<(), String> {
+        match self.clipboard.as_mut() {
+            Some(cb) => cb
+                .set_text(text.to_string())
+                .map_err(|e| format!("No se pudo copiar: {e}")),
+            None => Err("Clipboard no disponible (falló la inicialización)".to_string()),
         }
     }
 
