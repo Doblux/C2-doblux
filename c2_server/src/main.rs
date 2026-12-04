@@ -127,7 +127,23 @@ async fn main() -> color_eyre::Result<()> {
                     }
                     conn::ConnEvent::Data { id, data } => {
                         if let Some(agente) = app.agentes.iter_mut().find(|a| a.id == id) {
-                            agente.append_terminal_output(&data);
+                            // append_terminal_output nos devuelve el texto a archivar
+                            if let Some(to_archive) = agente.append_terminal_output(&data) {
+                                let filename = format!("agent_{}_output.log", id.as_u64());
+                                // Spawneamos una tarea asíncrona para guardar en disco
+                                tokio::spawn(async move {
+                                    use tokio::io::AsyncWriteExt;
+                                    // OpenOptions con append(true) asegura que NO se borre lo anterior
+                                    if let Ok(mut file) = tokio::fs::OpenOptions::new()
+                                            .create(true)
+                                            .append(true)
+                                            .open(&filename)
+                                            .await
+                                    {
+                                        let _ = file.write_all(to_archive.as_bytes()).await;
+                                    }
+                                });
+                            }
                         }
                     }
                 }

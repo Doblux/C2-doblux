@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque};
 use tokio::sync::mpsc;
 use crate::conn::ConnId;
 
@@ -297,9 +297,9 @@ impl Agente {
         }
     }
 
-    pub fn append_terminal_output(&mut self, data: &[u8]) -> bool {
+    pub fn append_terminal_output(&mut self, data: &[u8]) -> Option<String> {
         if data.is_empty() {
-            return false;
+            return None;
         }
 
         if Self::looks_binary(data) {
@@ -310,11 +310,9 @@ impl Agente {
                      [!] <BINARY> Si esperabas texto, revisá tu comando (ej: no hagas `cat` de un binario).\n",
                 );
             }
-            // Mientras dure el stream binario, no agregamos nada más.
-            return true;
+            return None;
         }
 
-        // Volvimos a texto plano: si estábamos en binario, avisamos y salimos.
         if self.binary_mode {
             self.binary_mode = false;
             self.terminal_output.push_str("\n[!] <FIN BINARIO> Volviendo a salida de texto.\n");
@@ -322,12 +320,44 @@ impl Agente {
 
         let texto = Self::bytes_to_terminal_text(data);
         if texto.is_empty() {
-            return false;
+            return None;
         }
-        self.terminal_output.push_str(&texto);
-        true
-    }
 
+        // Agregamos el nuevo texto al buffer de la terminal
+        self.terminal_output.push_str(&texto);
+
+        const MAX_BYTES: usize = 100_000;
+        
+        if self.terminal_output.len() > MAX_BYTES {
+            // Buscamos el último salto de línea antes de llegar al límite
+            // para no cortar una línea a la mitad.
+            let mut split_byte = 0;
+            let search_start = self.terminal_output.len() - 50_000; // Dejamos los últimos 50 KB
+            
+            if let Some(idx) = self.terminal_output[..search_start].rfind('\n') {
+                split_byte = idx + 1;
+            }
+
+            if split_byte > 0 {
+                // 1. Extraemos lo viejo
+                let to_archive = self.terminal_output[..split_byte].to_string();
+                
+                // 2. Dejamos solo lo nuevo
+                self.terminal_output = self.terminal_output[split_byte..].to_string();
+                
+                // 3. Avisamos en la UI
+                self.terminal_output.insert_str(0, 
+                    "[!] [SISTEMA] Buffer de 100 KB alcanzado.\n\
+                     [!] [SISTEMA] Output anterior guardado en disco.\n\
+                     [!] [SISTEMA] Pantalla limpiada.\n\n"
+                );
+                
+                return Some(to_archive);
+            }
+        }
+
+        None
+    }
 
     // PRIVADO =====================================================================
 
@@ -336,26 +366,24 @@ impl Agente {
             return false;
         }
 
-        // UTF-16 con BOM.
-        if data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]) {
-            return false;
+        // 1. Si hay bytes nulos, es 100% binario (ej. ejecutables, imágenes)
+        if data.contains(&0) {
+            return true;
         }
 
-        // UTF-8 con BOM.
-        let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
-
-        // Si es UTF-8 válido y no contiene controles inesperados,
-        // probablemente sea texto.
-        if std::str::from_utf8(data).is_ok() {
-            let control_bytes = data
-                .iter()
-                .filter(|&&b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r'))
-                .count();
-
-            return control_bytes as f32 / data.len() as f32 > 0.10;
+        // 2. Verificamos si es UTF-8 válido
+        let lossy = String::from_utf8_lossy(data);
+        
+        // Los códigos ANSI son UTF-8 válidos, así que no cuentan como error.
+        // Si hay caracteres de reemplazo (�), significa que los bytes no son texto.
+        let replacement_chars = lossy.chars().filter(|&c| c == '\u{FFFD}').count();
+        
+        if replacement_chars > 0 {
+            // Si más del 10% del texto es basura inválida, es binario.
+            return replacement_chars as f32 / lossy.len() as f32 > 0.10;
         }
 
-        true
+        false
     }
 
     /// Procesa bytes de texto: descarta ANSI/OSC, procesa `\b` y filtra `\r`.
@@ -367,29 +395,23 @@ impl Agente {
         while let Some(c) = chars.next() {
             match c {
                 '\n' | '\t' => out.push(c),
-                // NUEVO: descartamos '\r'. Un Paragraph de ratatui no puede
-                // sobreescribir una línea, así que dejarlo ensuciaría la salida
-                // con basura de las barras de progreso (curl, wget, etc.).
-                '\r' => { /* descartado */ }
-                '\u{0008}' => {
-                    if let Some(last) = out.chars().next_back() {
-                        if last != '\n' && last != '\r' {
-                            out.pop();
-                        }
-                    }
-                }
+                // Descartamos '\r' y retrocesos
+                '\r' | '\u{0008}' => { /* descartado */ }
                 '\u{1b}' => {
                     match chars.peek().copied() {
                         Some('[') => {
+                            // Secuencia de Control de Terminal (CSI) ej: \x1b[0;34m
                             chars.next();
                             while let Some(&n) = chars.peek() {
                                 chars.next();
-                                if n.is_ascii_alphabetic() || n == '~' {
+                                // Las secuencias CSI terminan con una letra o caracteres especiales
+                                if n.is_ascii_alphabetic() || n == '~' || n == '@' || n == '`' {
                                     break;
                                 }
                             }
                         }
                         Some(']') => {
+                            // Secuencia OSC (títulos de ventana, etc.)
                             chars.next();
                             while let Some(n) = chars.next() {
                                 if n == '\u{0007}' {
@@ -401,11 +423,10 @@ impl Agente {
                                 }
                             }
                         }
-                        Some(_) => { chars.next(); }
-                        None => {}
+                        _ => { chars.next(); }
                     }
                 }
-                c if c.is_control() => out.push(' '),
+                c if c.is_control() => out.push(' '), // Otros controles se vuelven espacio
                 c => out.push(c),
             }
         }

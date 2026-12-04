@@ -1,7 +1,7 @@
 use ratatui::{prelude::*, widgets::*};
 use crate::app::App;
 use crate::markdown::render_markdown;
-
+use crate::theme::Theme;
 // ─────────────────────────────────────────────────────────────────────────────
 // SCROLL HELPERS
 // ─────────────────────────────────────────────────────────────────────────────
@@ -171,26 +171,33 @@ pub fn draw(f: &mut Frame, app: &App) {
             } else {
                 agente.scroll_offset
             };
+            
             let lines: Vec<Line> = agente
                 .terminal_output
                 .split('\n')
                 .map(|line| {
-                    if line.contains("Conexión establecida") || line.contains("[FIN BINARIO]") {
-                        Line::from(Span::styled(line, theme.success))
+                    // Truncamos a 300 caracteres. Es más que suficiente para ver
+                    // cualquier cosa en la terminal. Evita el cálculo de wrap.
+                    let safe_line = if line.chars().count() > 300 {
+                        let mut s: String = line.chars().take(300).collect();
+                        s.push_str("... [truncado]");
+                        s
                     } else {
-                        Line::from(Span::styled(line, theme.output_text))
-                    }
+                        line.to_string()
+                    };
+                    style_output_line(&safe_line, theme)
                 })
-            .collect();
+                .collect();
 
             Paragraph::new(Text::from(lines))
                 .block(
                     Block::bordered()
-                    .border_style(theme.border)
-                    .title(Span::styled(" Terminal ", theme.title))
-                    .title_bottom(bottom_title),
+                        .border_style(theme.border)
+                        .title(Span::styled(" Terminal ", theme.title))
+                        .title_bottom(bottom_title),
                 )
-                .wrap(Wrap { trim: false })
+                // ¡QUITAMOS EL WRAP! Ratatui dibuja la línea y si se pasa, la corta.
+                // Sin esto, la CPU se quema calculando los puntos de corte.
                 .scroll((display_scroll, 0))
         } else {
             Paragraph::new(app.current_terminal_output())
@@ -493,4 +500,185 @@ fn build_input_lines(
 
     let count = lines.len();
     (lines, count)
+}
+
+/// Estiliza una línea completa del output.
+/// Devuelve un `Line` con múltiples `Span` para resaltar elementos
+/// como carpetas, ejecutables, SUID o rutas de `find` dentro de un mismo renglón.
+fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
+    // ── 1. Prioridades altas (toda la línea) ─────────────────────────────
+    if line.starts_with("[>]") {
+        return Line::from(Span::styled(line.to_string(), theme.title));
+    }
+
+    if line.contains("Conexión establecida") || line.contains("[FIN BINARIO]") {
+        return Line::from(Span::styled(line.to_string(), theme.success));
+    }
+
+    if line.contains("<BINARY>") {
+        return Line::from(Span::styled(line.to_string(), theme.ai_loading));
+    }
+
+    // NUEVO: Colores para LinPEAS
+    if line.starts_with("[+]") {
+        return Line::from(Span::styled(line.to_string(), theme.success));
+    }
+    if line.starts_with("[-]") || line.starts_with("[!]") {
+        return Line::from(Span::styled(line.to_string(), theme.error));
+    }
+    if line.starts_with("[?]") {
+        return Line::from(Span::styled(line.to_string(), theme.help_key));
+    }
+
+    let lower = line.to_lowercase();
+    let looks_like_error = lower.contains("error")
+        || lower.contains("permission denied")
+        || lower.contains("no such file")
+        || lower.contains("command not found")
+        || lower.contains("failed")
+        || lower.contains("timed out")
+        || lower.contains("timeout");
+
+    if looks_like_error {
+        return Line::from(Span::styled(line.to_string(), theme.error));
+    }
+
+    if line.starts_with("[*]") {
+        return Line::from(Span::styled(line.to_string(), theme.help));
+    }
+
+
+    // ── 2. Detección de `find` (rutas absolutas solas) ────────────────────
+    let trimmed = line.trim();
+    if !trimmed.is_empty() && !trimmed.contains(' ') && (trimmed.starts_with('/') || trimmed.starts_with("./")) {
+        // Es una ruta (ej. salida de `find`)
+        if trimmed.starts_with("/usr/bin/")
+            || trimmed.starts_with("/usr/sbin/")
+            || trimmed.starts_with("/bin/")
+            || trimmed.starts_with("/sbin/")
+        {
+            // Probable binario SUID / privilegiado (peligroso)
+            return Line::from(Span::styled(line.to_string(), theme.error));
+        }
+        // Otras rutas (ej. /usr/lib, /opt)
+        return Line::from(Span::styled(line.to_string(), theme.success));
+    }
+
+    // ── 3. Detección de `ls -lah` (bloque de permisos al inicio) ──────────
+    // Tokenizamos preservando los espacios originales
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    for (i, c) in line.char_indices() {
+        if c == ' ' {
+            tokens.push(&line[start..=i]);
+            start = i + 1;
+        }
+    }
+    if start < line.len() {
+        tokens.push(&line[start..]);
+    }
+
+    let first_token = tokens.first().map(|t| t.trim()).unwrap_or("");
+    
+    // Heurística para ver si es una línea de `ls -l`
+    let is_ls_lah = first_token.len() >= 10
+        && (first_token.starts_with('d') || first_token.starts_with('-') || first_token.starts_with('l'))
+        && first_token.chars().skip(1).all(|c| c.is_ascii_alphabetic() || c == '-');
+
+    if is_ls_lah {
+        let chars: Vec<char> = first_token.chars().collect();
+        let is_dir = chars[0] == 'd';
+        let is_link = chars[0] == 'l';
+        let has_suid = matches!(chars.get(3), Some('s' | 'S'));
+        let has_sgid = matches!(chars.get(6), Some('s' | 'S'));
+        let has_x = first_token.contains('x');
+
+        // Determinamos el color que tendrá el NOMBRE del archivo
+        let mut file_style = theme.output_text;
+        if is_dir {
+            file_style = theme.title;
+        } else if is_link {
+            file_style = theme.help_key;
+        } else if has_suid || has_sgid {
+            file_style = theme.error;
+        } else if has_x {
+            file_style = theme.success;
+        }
+
+        let mut spans = Vec::new();
+        for (i, token) in tokens.iter().enumerate() {
+            let word = token.trim();
+            if word.is_empty() {
+                spans.push(Span::styled(token.to_string(), theme.output_text));
+                continue;
+            }
+
+            let style = if i == 0 {
+                // El bloque de permisos
+                if is_dir {
+                    theme.title
+                } else if has_suid || has_sgid {
+                    theme.error
+                } else if has_x {
+                    theme.success
+                } else {
+                    theme.help
+                }
+            } else if word == "." || word == ".." {
+                // Los directorios ocultos actual y padre
+                theme.title
+            } else if word == "->" {
+                // Flecha de enlace simbólico
+                theme.help
+            } else if i == tokens.len() - 1 && !is_link {
+                // El nombre del archivo (último token) en un archivo normal
+                file_style
+            } else if is_link && i == tokens.len() - 1 {
+                // El destino del enlace simbólico
+                theme.help_key
+            } else {
+                // Otros tokens (dueño, tamaño, fecha) o marcadores ls -F
+                if word.ends_with('/') {
+                    theme.title
+                } else if word.ends_with('*') {
+                    theme.success
+                } else if word.ends_with('@') {
+                    theme.help_key
+                } else {
+                    theme.output_text
+                }
+            };
+            spans.push(Span::styled(token.to_string(), style));
+        }
+        return Line::from(spans);
+    }
+
+    // ── 4. Fallback general (para `ls` sin -l, `whoami`, etc.) ─────────────
+    let mut spans = Vec::new();
+    for token in tokens {
+        let word = token.trim();
+        if word.is_empty() {
+            spans.push(Span::styled(token.to_string(), theme.output_text));
+            continue;
+        }
+
+        let style = if word == "." || word == ".." {
+            theme.title
+        } else if word.ends_with('/') {
+            theme.title
+        } else if word.ends_with('*') {
+            theme.success
+        } else if word.ends_with('@') {
+            theme.help_key
+        } else {
+            theme.output_text
+        };
+        spans.push(Span::styled(token.to_string(), style));
+    }
+
+    if spans.is_empty() {
+        return Line::default();
+    }
+
+    Line::from(spans)
 }
