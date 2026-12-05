@@ -1,0 +1,6 @@
+# Artefactos de compilación de Rust
+target/
+
+# Logs locales
+*.log
+agent_*_output.log

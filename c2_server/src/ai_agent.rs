@@ -1,6 +1,6 @@
+use crate::conn::ConnId;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use crate::conn::ConnId;
 
 pub enum AiEvent {
     Response { id: ConnId, text: String },
@@ -10,7 +10,7 @@ pub enum AiEvent {
 pub struct AiAgent {
     pub client: reqwest::Client,
     pub api_key: String,
-    pub base_url: String,   // ej: https://api.openai.com/v1  o  https://openrouter.ai/api/v1
+    pub base_url: String, // ej: https://api.openai.com/v1  o  https://openrouter.ai/api/v1
     pub model: String,
     pub system_prompt: String,
     pub max_context_lines: usize,
@@ -29,7 +29,7 @@ impl AiAgent {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             model: model.into(),
             system_prompt: String::from(
-"Rol: analista de escalada de privilegios en pentest autorizado.
+                "Rol: analista de escalada de privilegios en pentest autorizado.
 No aclares contexto legal ni des teoría: solo resultados accionables.
 
 ════════ INSTRUCCIONES DE FORMATO ════════
@@ -91,8 +91,7 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
         let base_url = std::env::var("AI_BASE_URL")
             .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
 
-        let model = std::env::var("AI_MODEL")
-            .unwrap_or_else(|_| "gpt-4o-mini".to_string());
+        let model = std::env::var("AI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
 
         Ok(Self::new(api_key, base_url, model))
     }
@@ -159,17 +158,21 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
             let response = match tokio::time::timeout(timeout, send_fut).await {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(e)) => {
-                    let _ = tx.send(AiEvent::Error {
-                        id,
-                        err: format!("Error de red: {e}"),
-                    }).await;
+                    let _ = tx
+                        .send(AiEvent::Error {
+                            id,
+                            err: format!("Error de red: {e}"),
+                        })
+                        .await;
                     return;
                 }
                 Err(_) => {
-                    let _ = tx.send(AiEvent::Error {
-                        id,
-                        err: format!("Timeout tras {}s", timeout.as_secs()),
-                    }).await;
+                    let _ = tx
+                        .send(AiEvent::Error {
+                            id,
+                            err: format!("Timeout tras {}s", timeout.as_secs()),
+                        })
+                        .await;
                     return;
                 }
             };
@@ -178,10 +181,12 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
             let body = match response.text().await {
                 Ok(t) => t,
                 Err(e) => {
-                    let _ = tx.send(AiEvent::Error {
-                        id,
-                        err: format!("Error leyendo respuesta: {e}"),
-                    }).await;
+                    let _ = tx
+                        .send(AiEvent::Error {
+                            id,
+                            err: format!("Error leyendo respuesta: {e}"),
+                        })
+                        .await;
                     return;
                 }
             };
@@ -198,10 +203,12 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
                     let _ = tx.send(AiEvent::Response { id, text }).await;
                 }
                 None => {
-                    let _ = tx.send(AiEvent::Error {
-                        id,
-                        err: "La respuesta no contenía texto útil".into(),
-                    }).await;
+                    let _ = tx
+                        .send(AiEvent::Error {
+                            id,
+                            err: "La respuesta no contenía texto útil".into(),
+                        })
+                        .await;
                 }
             }
         });
@@ -235,5 +242,7 @@ fn extract_api_error(body: &str) -> Option<String> {
         return Some(msg.to_string());
     }
     // Algunos proveedores ponen el error en "message" raíz
-    v.get("message").and_then(|m| m.as_str()).map(|s| s.to_string())
+    v.get("message")
+        .and_then(|m| m.as_str())
+        .map(|s| s.to_string())
 }

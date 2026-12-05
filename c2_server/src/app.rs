@@ -58,10 +58,8 @@ impl LayoutRects {
         let inner_w = rect.width.saturating_sub(2);
         let inner_h = rect.height.saturating_sub(2);
 
-        let fuera_del_panel = col < inner_x
-            || col >= inner_x + inner_w
-            || row < inner_y
-            || row >= inner_y + inner_h;
+        let fuera_del_panel =
+            col < inner_x || col >= inner_x + inner_w || row < inner_y || row >= inner_y + inner_h;
 
         if fuera_del_panel {
             return None;
@@ -86,6 +84,25 @@ impl LayoutRects {
             .find(|bloque| content_row >= bloque.start_row && content_row < bloque.end_row)
             .map(|bloque| bloque.index)
     }
+}
+
+// ─── Estado visible ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusKind {
+    Info,
+    Warning,
+    Error,
+}
+
+/// Mensaje breve que se muestra en la barra inferior de la TUI.
+/// No reemplaza al log: sirve para que el operador vea lo importante
+/// (bind, desconexión, IA no configurada, clipboard) sin romper el frame.
+#[derive(Debug, Clone)]
+pub struct StatusMessage {
+    pub kind: StatusKind,
+    pub text: String,
+    pub expires_at: Option<Instant>,
 }
 
 // ─── App ─────────────────────────────────────────────────────────────────────
@@ -113,6 +130,9 @@ pub struct App {
     pub key_select_next: String,
 
     pub clipboard: Option<arboard::Clipboard>,
+
+    /// Último mensaje de estado visible; expira automáticamente.
+    pub status: Option<StatusMessage>,
 }
 
 impl App {
@@ -135,15 +155,12 @@ impl App {
 
         let themes = Theme::all();
 
-        let clipboard = match arboard::Clipboard::new() {
-            Ok(cb) => Some(cb),
-            Err(e) => {
-                eprintln!("[clipboard] No se pudo inicializar: {e}");
-                None
-            }
+        let (clipboard, clipboard_error) = match arboard::Clipboard::new() {
+            Ok(cb) => (Some(cb), None),
+            Err(e) => (None, Some(e.to_string())),
         };
 
-        Self {
+        let mut app = Self {
             agentes: vec![],
             agente_seleccionado: 0,
             should_quit: false,
@@ -164,7 +181,15 @@ impl App {
             key_select_prev: "up".to_string(),
             key_select_next: "down".to_string(),
             clipboard,
+            status: None,
+        };
+
+        if let Some(e) = clipboard_error {
+            crate::log::warn(format_args!("[clipboard] no se pudo inicializar: {e}"));
+            app.set_status(StatusKind::Warning, format!("Clipboard no disponible: {e}"));
         }
+
+        app
     }
 
     pub fn add_agent(
@@ -195,25 +220,48 @@ impl App {
             ai_context: String::new(),
             ai_scroll_offset: 0,
             ai_auto_scroll: true,
+            pending_archive: String::new(),
         };
         self.agentes.push(nuevo_agente);
     }
 
     pub fn remove_agent(&mut self, index: usize) {
-        if index < self.agentes.len() {
-            self.agentes.remove(index);
-            if self.agentes.is_empty() {
-                self.agente_seleccionado = 0;
-            } else if self.agente_seleccionado >= self.agentes.len() {
-                self.agente_seleccionado = self.agentes.len() - 1;
-            }
+        if index >= self.agentes.len() {
+            return;
+        }
+
+        let new_len = self.agentes.len() - 1;
+        self.agente_seleccionado = selection_after_remove(self.agente_seleccionado, index, new_len);
+
+        self.agentes.remove(index);
+    }
+
+    pub fn set_status(&mut self, kind: StatusKind, text: impl Into<String>) {
+        self.status = Some(StatusMessage {
+            kind,
+            text: text.into(),
+            expires_at: Some(Instant::now() + Duration::from_secs(8)),
+        });
+    }
+
+    pub fn update_status(&mut self) {
+        let expired = self
+            .status
+            .as_ref()
+            .and_then(|status| status.expires_at)
+            .is_some_and(|expires_at| Instant::now() >= expires_at);
+
+        if expired {
+            self.status = None;
         }
     }
 
     pub fn apply_ai_response(&mut self, id: ConnId, text: String) {
         match self.agentes.iter_mut().find(|a| a.id == id) {
             Some(agente) => {
-                if let Some(ctx) = extract_section(&text, "<<<CONTEXT_UPDATE>>>", "<<<END_CONTEXT>>>") {
+                if let Some(ctx) =
+                    extract_section(&text, "<<<CONTEXT_UPDATE>>>", "<<<END_CONTEXT>>>")
+                {
                     agente.ai_context = truncate_to_bytes(ctx, 8_000);
                 }
 
@@ -230,7 +278,13 @@ impl App {
                 agente.ai_auto_scroll = true;
             }
             None => {
-                eprintln!("[IA] Respuesta tardía ignorada: {id} ya no está conectado");
+                crate::log::warn(format_args!(
+                    "[IA] respuesta tardía para {id}: el agente ya no está conectado"
+                ));
+                self.set_status(
+                    StatusKind::Warning,
+                    format!("Respuesta IA tardía para {id}: el agente ya no está conectado"),
+                );
             }
         }
     }
@@ -249,7 +303,13 @@ impl App {
                 agente.ai_auto_scroll = true;
             }
             None => {
-                eprintln!("[IA] Error tardío ignorado: {id} ya no está conectado ({err})");
+                crate::log::error(format_args!(
+                    "[IA] error tardío para {id}: el agente ya no está conectado ({err})"
+                ));
+                self.set_status(
+                    StatusKind::Error,
+                    format!("Error IA tardío para {id}: el agente ya no está conectado"),
+                );
             }
         }
     }
@@ -323,4 +383,59 @@ fn truncate_to_bytes(s: String, max_bytes: usize) -> String {
         end -= 1;
     }
     s[..end].to_string()
+}
+
+/// Calcula la selección después de eliminar `removed` de una lista que
+/// pasará a tener `new_len` elementos.
+///
+/// Si se elimina un agente anterior al seleccionado, el índice baja uno para
+/// seguir apuntando al mismo agente lógico. Luego se clampea al último válido.
+fn selection_after_remove(selected: usize, removed: usize, new_len: usize) -> usize {
+    if new_len == 0 {
+        return 0;
+    }
+
+    let selected = if removed < selected {
+        selected - 1
+    } else {
+        selected
+    };
+
+    selected.min(new_len - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{App, StatusKind, selection_after_remove};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn seleccion_se_ajusta_al_eliminar_anterior() {
+        // [A, B, C] con B seleccionado (1); se elimina A (0) → queda [B, C]
+        // y la selección debe seguir en B (0).
+        assert_eq!(selection_after_remove(1, 0, 2), 0);
+        // [A, B, C] con C seleccionado (2); se elimina A (0) → queda [B, C]
+        // y la selección debe seguir en C (1).
+        assert_eq!(selection_after_remove(2, 0, 2), 1);
+    }
+
+    #[test]
+    fn seleccion_se_clampea_al_eliminar_ultimo() {
+        assert_eq!(selection_after_remove(2, 2, 2), 1);
+        assert_eq!(selection_after_remove(0, 0, 0), 0);
+        assert_eq!(selection_after_remove(1, 1, 1), 0);
+    }
+
+    #[test]
+    fn status_expira() {
+        let mut app = App::new(0);
+        app.set_status(StatusKind::Info, "test");
+
+        app.status.as_mut().unwrap().expires_at =
+            Some(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
+
+        app.update_status();
+
+        assert!(app.status.is_none());
+    }
 }

@@ -1,8 +1,8 @@
 // src/ui.rs
 
 use crate::agente::NO_CODE_SELECTION;
-use crate::app::{App, LayoutRects, VisualCodeBlock};
-use crate::markdown::{render_markdown_with_ranges, CodeBlockRange};
+use crate::app::{App, LayoutRects, StatusKind, VisualCodeBlock};
+use crate::markdown::{CodeBlockRange, render_markdown_with_ranges};
 use crate::theme::Theme;
 use ratatui::{prelude::*, widgets::*};
 
@@ -13,16 +13,26 @@ use ratatui::{prelude::*, widgets::*};
 pub fn draw(f: &mut Frame, app: &App) -> LayoutRects {
     let mut layout = LayoutRects::default();
 
+    // La barra de estado ocupa una fila al fondo. El resto de la UI conserva
+    // sus coordenadas relativas a `main_area`, no a la pantalla completa.
+    let main_area = if app.status.is_some() && f.area().height > 1 {
+        let areas = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(f.area());
+        draw_status_bar(f, app, areas[1]);
+        areas[0]
+    } else {
+        f.area()
+    };
+
     let columnas = if app.show_ai_panel {
         Layout::horizontal([
             Constraint::Percentage(18),
             Constraint::Percentage(52),
             Constraint::Percentage(30),
         ])
-        .split(f.area())
+        .split(main_area)
     } else {
         Layout::horizontal([Constraint::Percentage(20), Constraint::Percentage(80)])
-            .split(f.area())
+            .split(main_area)
     };
 
     draw_agents_panel(f, app, columnas[0]);
@@ -37,6 +47,26 @@ pub fn draw(f: &mut Frame, app: &App) -> LayoutRects {
     }
 
     layout
+}
+
+fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
+    let Some(status) = &app.status else {
+        return;
+    };
+
+    let style = match status.kind {
+        StatusKind::Info => app.theme.help,
+        StatusKind::Warning => app.theme.ai_loading,
+        StatusKind::Error => app.theme.error,
+    };
+
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(" {} ", status.text),
+            style,
+        ))),
+        area,
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -82,11 +112,7 @@ fn draw_terminal_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut Layout
         return;
     }
 
-    let input_inner_width = area
-        .width
-        .saturating_sub(12)
-        .saturating_sub(2)
-        .max(1) as usize;
+    let input_inner_width = area.width.saturating_sub(12).saturating_sub(2).max(1) as usize;
 
     let input_line_count = app
         .current_agent()
@@ -184,8 +210,7 @@ fn draw_input_row(
     layout: &mut LayoutRects,
     theme: &Theme,
 ) {
-    let sub_areas =
-        Layout::horizontal([Constraint::Min(10), Constraint::Length(12)]).split(area);
+    let sub_areas = Layout::horizontal([Constraint::Min(10), Constraint::Length(12)]).split(area);
 
     let input_area = sub_areas[0];
     let button_area = sub_areas[1];
@@ -552,7 +577,10 @@ fn logical_to_visual(
                 return None;
             }
             let start = visual_starts[rango.start_line];
-            let end = visual_starts.get(rango.end_line).copied().unwrap_or(acumulado);
+            let end = visual_starts
+                .get(rango.end_line)
+                .copied()
+                .unwrap_or(acumulado);
             Some(VisualCodeBlock {
                 index: rango.index,
                 start_row: start,

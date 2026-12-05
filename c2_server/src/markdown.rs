@@ -637,8 +637,7 @@ impl<'a> Renderer<'a> {
 
         let prefijo_cita = self.quote_prefix();
         if !prefijo_cita.is_empty() {
-            self.spans
-                .push(Span::styled(prefijo_cita, self.theme.help));
+            self.spans.push(Span::styled(prefijo_cita, self.theme.help));
         }
 
         // Indentamos según la profundidad de la lista

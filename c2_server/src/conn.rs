@@ -22,6 +22,14 @@ impl ConnId {
     }
 }
 
+#[cfg(test)]
+impl ConnId {
+    /// Constructor para tests de otros módulos; no existe en builds normales.
+    pub(crate) fn test(value: u64) -> Self {
+        Self(value)
+    }
+}
+
 impl std::fmt::Display for ConnId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "conn#{}", self.0)
@@ -65,19 +73,21 @@ pub enum ConnEvent {
 
 // ── listener ───────────────────────────────────────────────────────────────
 
-/// Escucha en `address`, emite eventos en `tx`.
+/// Escucha en un `TcpListener` ya bindeado, emite eventos en `tx`.
+///
+/// El bind se hace en `main` para que un puerto ocupado falle antes de
+/// inicializar la TUI y no quede un banner diciendo "ESCUCHANDO" sin servidor.
 ///
 /// # Parámetros
 /// - `max_connections`: máximo de conexiones simultáneas (mínimo efectivo: 1).
 /// - `idle_timeout`: tiempo sin recibir datos antes de cerrar la conexión.
 ///   `None` deshabilita el timeout (no recomendado en producción).
 pub async fn listen(
-    address: &str,
+    listener: TcpListener,
     tx: mpsc::Sender<ConnEvent>,
     max_connections: usize,
     idle_timeout: Option<Duration>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let listener = TcpListener::bind(address).await?;
     let limiter = Arc::new(Semaphore::new(max_connections.max(1)));
     let next_id = AtomicU64::new(1);
     let mut tasks: JoinSet<()> = JoinSet::new();
@@ -87,7 +97,7 @@ pub async fn listen(
         // Recolectamos tareas terminadas; logueamos panics en lugar de tirarlos.
         while let Some(result) = tasks.try_join_next() {
             if let Err(e) = result {
-                eprintln!("[conn] tarea finalizó con panic: {e}");
+                crate::log::error(format_args!("[conn] tarea finalizó con panic: {e}"));
             }
         }
 
@@ -102,7 +112,7 @@ pub async fn listen(
                 pair
             }
             Err(e) => {
-                eprintln!("[conn] error en accept: {e}");
+                crate::log::warn(format_args!("[conn] error en accept: {e}"));
                 drop(permit);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(1));
@@ -111,7 +121,7 @@ pub async fn listen(
         };
 
         if let Err(e) = socket.set_nodelay(true) {
-            eprintln!("[conn] set_nodelay falló para {peer}: {e}");
+            crate::log::warn(format_args!("[conn] set_nodelay falló para {peer}: {e}"));
         }
 
         let id = ConnId(next_id.fetch_add(1, Ordering::Relaxed));
@@ -143,7 +153,7 @@ pub async fn listen(
                     match rx_out.recv().await {
                         Some(chunk) => {
                             if let Err(e) = writer.write_all(&chunk).await {
-                                eprintln!("[conn] {id} write: {e}");
+                                crate::log::warn(format_args!("[conn] {id} write: {e}"));
                                 let _ = writer.shutdown().await;
                                 return CloseReason::WriteError;
                             }
@@ -171,19 +181,15 @@ pub async fn listen(
             stop.cancel();
 
             // Esperamos al writer con un timeout de cortesía.
-            let write_reason = match tokio::time::timeout(
-                Duration::from_millis(500),
-                writer_task,
-            )
-            .await
-            {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    eprintln!("[conn] {id} writer panic: {e}");
-                    CloseReason::WriteError
-                }
-                Err(_) => CloseReason::WriteError, // timeout: algo se trabó
-            };
+            let write_reason =
+                match tokio::time::timeout(Duration::from_millis(500), writer_task).await {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        crate::log::error(format_args!("[conn] {id} writer panic: {e}"));
+                        CloseReason::WriteError
+                    }
+                    Err(_) => CloseReason::WriteError, // timeout: algo se trabó
+                };
 
             // El motivo final: si el lector terminó por razón propia la
             // reportamos; si fue el writer quien disparó primero, lo usamos.
@@ -208,7 +214,9 @@ pub async fn listen(
     let drain = async {
         while let Some(result) = tasks.join_next().await {
             if let Err(e) = result {
-                eprintln!("[conn] tarea (shutdown) finalizó con panic: {e}");
+                crate::log::error(format_args!(
+                    "[conn] tarea (shutdown) finalizó con panic: {e}"
+                ));
             }
         }
     };
@@ -235,7 +243,7 @@ async fn pump(
             Some(timeout) => match tokio::time::timeout(timeout, read_fut).await {
                 Ok(r) => r,
                 Err(_) => {
-                    eprintln!("[conn] {id} idle timeout ({timeout:?})");
+                    crate::log::info(format_args!("[conn] {id} idle timeout ({timeout:?})"));
                     return CloseReason::IdleTimeout;
                 }
             },
@@ -254,7 +262,7 @@ async fn pump(
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                eprintln!("[conn] {id} read: {e}");
+                crate::log::warn(format_args!("[conn] {id} read: {e}"));
                 return CloseReason::ReadError;
             }
         }

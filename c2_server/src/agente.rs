@@ -1,6 +1,28 @@
+// src/agente.rs
+
 use crate::conn::ConnId;
 use std::collections::VecDeque;
 use tokio::sync::mpsc;
+
+// ── Constantes de buffer ──────────────────────────────────────────────────────
+//
+// Vivir aquí (y no como literales dentro de los métodos) permite que los tests
+// usen las mismas constantes que el código de producción: si cambian, los tests
+// reflejan el cambio automáticamente.
+
+/// Tamaño máximo del buffer de salida de terminal (en bytes UTF-8).
+pub const MAX_OUTPUT_BYTES: usize = 100_000;
+
+/// Cuántos bytes de cola conservamos después de un recorte.
+/// Debe ser menor que MAX_OUTPUT_BYTES - ARCHIVE_NOTICE.len().
+const KEEP_OUTPUT_BYTES: usize = MAX_OUTPUT_BYTES / 2; // ~50 KB
+
+/// Aviso que se inserta al principio del buffer tras cada recorte.
+const ARCHIVE_NOTICE: &str = "[!] [SISTEMA] Buffer de 100 KB alcanzado.\n\
+                              [!] [SISTEMA] Output anterior guardado en disco.\n\
+                              [!] [SISTEMA] Pantalla limpiada.\n\n";
+
+// ─────────────────────────────────────────────────────────────────────────────
 
 pub struct Agente {
     pub id: ConnId,
@@ -32,9 +54,12 @@ pub struct Agente {
     /// Si true, el panel IA sigue el final del contenido automáticamente.
     /// Se desactiva en cuanto el usuario hace scroll manual hacia arriba.
     pub ai_auto_scroll: bool,
+    /// Texto descartado por recortes, pendiente de que main lo persista.
+    /// Se acumula en orden y se vacía con `take_pending_archive`.
+    pub(crate) pending_archive: String,
 }
 
-/// Índice "ninguno seleccionado (codigo de ia)".
+/// Índice "ninguno seleccionado" para bloques de código IA.
 pub const NO_CODE_SELECTION: usize = usize::MAX;
 
 impl Agente {
@@ -247,12 +272,43 @@ impl Agente {
             }
             end_pos += ch.len_utf8();
         }
-        if end_pos > self.cursor_pos {
-            self.terminal_input.drain(self.cursor_pos..end_pos);
+        self.terminal_input.drain(self.cursor_pos..end_pos);
+    }
+
+    /// Único punto de escritura sobre `terminal_output`.
+    ///
+    /// Garantiza el invariante `terminal_output.len() <= MAX_OUTPUT_BYTES` en
+    /// todos los caminos: salida de red, avisos binarios, eco de comandos,
+    /// errores de envío y mensaje de desconexión. Si hay recorte, el texto
+    /// descartado se acumula en `pending_archive` para que main lo persista.
+    pub(crate) fn push_output(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+
+        self.terminal_output.push_str(text);
+
+        if let Some(archived) = archive_old_output(&mut self.terminal_output) {
+            self.pending_archive.push_str(&archived);
         }
     }
 
-    pub async fn send_input(&mut self) -> Result<(), String> {
+    /// Extrae y vacía el texto pendiente de archivar.
+    pub(crate) fn take_pending_archive(&mut self) -> Option<String> {
+        if self.pending_archive.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.pending_archive))
+        }
+    }
+
+    /// Envía el contenido de terminal_input al agente remoto.
+    ///
+    /// Solo bloquea si terminal_input está literalmente vacío (sin ningún
+    /// carácter). Esto permite enviar líneas en blanco (\n insertado por
+    /// Action::Newline) y whitespace, que tienen semántica real en prompts
+    /// interactivos (bash esperando confirmación, python REPL, etc.).
+    pub fn send_command(&mut self) -> Result<(), String> {
         if self.terminal_input.is_empty() {
             return Ok(());
         }
@@ -285,8 +341,7 @@ impl Agente {
         }
 
         let texto_enviado = self.terminal_input.trim_end_matches('\n').to_string();
-        self.terminal_output
-            .push_str(&format!("[>] {}\n", texto_enviado));
+        self.push_output(&format!("[>] {}\n", texto_enviado));
 
         self.guardar_en_historial(texto_enviado);
 
@@ -309,59 +364,36 @@ impl Agente {
         }
     }
 
-    pub fn append_terminal_output(&mut self, data: &[u8]) -> Option<String> {
+    /// Agrega datos de red al buffer de salida del terminal.
+    ///
+    /// Todos los writes pasan por `push_output`, que garantiza
+    /// `self.terminal_output.len() <= MAX_OUTPUT_BYTES`. El texto descartado
+    /// queda en `pending_archive`; main lo drena y lo persiste en disco.
+    pub fn append_terminal_output(&mut self, data: &[u8]) {
         if data.is_empty() {
-            return None;
+            return;
         }
 
         if Self::looks_binary(data) {
             if !self.binary_mode {
                 self.binary_mode = true;
-                self.terminal_output.push_str(
+                self.push_output(
                     "\n[!] <BINARY> Stream binario detectado. Contenido omitido.\n\
                      [!] <BINARY> Si esperabas texto, revisá tu comando (ej: no hagas `cat` de un binario).\n",
                 );
             }
-            return None;
+            return;
         }
 
         if self.binary_mode {
             self.binary_mode = false;
-            self.terminal_output
-                .push_str("\n[!] <FIN BINARIO> Volviendo a salida de texto.\n");
+            self.push_output("\n[!] <FIN BINARIO> Volviendo a salida de texto.\n");
         }
 
         let texto = Self::bytes_to_terminal_text(data);
-        if texto.is_empty() {
-            return None;
+        if !texto.is_empty() {
+            self.push_output(&texto);
         }
-
-        self.terminal_output.push_str(&texto);
-
-        const MAX_BYTES: usize = 100_000;
-
-        if self.terminal_output.len() > MAX_BYTES {
-            let mut split_byte = 0;
-            let search_start = self.terminal_output.len() - 50_000;
-
-            if let Some(idx) = self.terminal_output[..search_start].rfind('\n') {
-                split_byte = idx + 1;
-            }
-
-            if split_byte > 0 {
-                let to_archive = self.terminal_output[..split_byte].to_string();
-                self.terminal_output = self.terminal_output[split_byte..].to_string();
-                self.terminal_output.insert_str(
-                    0,
-                    "[!] [SISTEMA] Buffer de 100 KB alcanzado.\n\
-                     [!] [SISTEMA] Output anterior guardado en disco.\n\
-                     [!] [SISTEMA] Pantalla limpiada.\n\n",
-                );
-                return Some(to_archive);
-            }
-        }
-
-        None
     }
 
     /// Extrae todos los fenced code blocks del markdown (en orden).
@@ -421,7 +453,7 @@ impl Agente {
         self.ai_clipboard_feedback = None;
     }
 
-    // PRIVADO =====================================================================
+    // ── PRIVADO ──────────────────────────────────────────────────────────────
 
     fn looks_binary(data: &[u8]) -> bool {
         if data.is_empty() {
@@ -438,7 +470,12 @@ impl Agente {
         false
     }
 
-    /// Procesa bytes de texto: descarta ANSI/OSC, procesa `\b` y filtra `\r`.
+    /// Convierte bytes de red a texto limpio para el terminal.
+    ///
+    /// - Usa `from_utf8_lossy`: bytes inválidos → U+FFFD (sin panic).
+    /// - Descarta secuencias ANSI CSI (ESC [) y OSC (ESC ]).
+    /// - Descarta \r y \b (sin semántica en nuestro widget de texto plano).
+    /// - Reemplaza otros caracteres de control por espacio.
     fn bytes_to_terminal_text(data: &[u8]) -> String {
         let lossy = String::from_utf8_lossy(data);
         let mut out = String::with_capacity(lossy.len());
@@ -447,35 +484,32 @@ impl Agente {
         while let Some(c) = chars.next() {
             match c {
                 '\n' | '\t' => out.push(c),
-                '\r' | '\u{0008}' => { /* descartado */ }
-                '\u{1b}' => {
-                    match chars.peek().copied() {
-                        Some('[') => {
-                            chars.next();
-                            while let Some(&n) = chars.peek() {
-                                chars.next();
-                                if n.is_ascii_alphabetic() || n == '~' || n == '@' || n == '`' {
-                                    break;
-                                }
+                '\r' | '\u{0008}' => {}
+                '\u{1b}' => match chars.peek().copied() {
+                    Some('[') => {
+                        chars.next();
+                        for ch in chars.by_ref() {
+                            if ch.is_ascii_alphabetic() || ch == '~' || ch == '@' || ch == '`' {
+                                break;
                             }
-                        }
-                        Some(']') => {
-                            chars.next();
-                            while let Some(n) = chars.next() {
-                                if n == '\u{0007}' {
-                                    break;
-                                }
-                                if n == '\u{1b}' && chars.peek() == Some(&'\\') {
-                                    chars.next();
-                                    break;
-                                }
-                            }
-                        }
-                        _ => {
-                            chars.next();
                         }
                     }
-                }
+                    Some(']') => {
+                        chars.next();
+                        while let Some(ch) = chars.next() {
+                            if ch == '\u{0007}' {
+                                break;
+                            }
+                            if ch == '\u{1b}' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        chars.next();
+                    }
+                },
                 c if c.is_control() => out.push(' '),
                 c => out.push(c),
             }
@@ -496,5 +530,327 @@ impl Agente {
             Some(pos) => line_start + pos,
             None => self.terminal_input.len(),
         }
+    }
+}
+
+// ── Funciones libres de gestión del buffer ────────────────────────────────────
+//
+// Se declaran fuera del impl para poder testearlas directamente sin construir
+// un Agente (que requiere ConnId + mpsc::Sender).
+//
+// archive_old_output es el único punto de entrada público; archive_split_index
+// se expone como pub para que los tests puedan verificar el índice de corte
+// sin mutar el buffer.
+
+/// Calcula el byte de corte para archivar la parte vieja del buffer.
+///
+/// **Garantía de tamaño:** elige el corte de forma que
+///   `buffer.len() - split + ARCHIVE_NOTICE.len() <= MAX_OUTPUT_BYTES`.
+///
+/// Algoritmo:
+///   1. `adjusted_start` = punto de corte candidato ajustado a char boundary.
+///   2. Busca el último '\n' antes de `adjusted_start` para evitar partir líneas.
+///   3. Verifica que el buffer resultante quedaría dentro del límite.
+///      Si el '\n' está demasiado atrás, usa `adjusted_start` directamente.
+///
+/// Retorna `None` si el buffer ya está dentro del límite.
+pub fn archive_split_index(buffer: &str) -> Option<usize> {
+    if buffer.len() <= MAX_OUTPUT_BYTES {
+        return None;
+    }
+
+    let raw_keep_start = buffer.len().saturating_sub(KEEP_OUTPUT_BYTES);
+
+    // Ajustamos al byte de inicio del carácter UTF-8 más cercano.
+    // Sin esto, `buffer[..pos]` puede entrar en panic si pos cae en el
+    // interior de un carácter multibyte (ej. byte 1 de "中" = 3 bytes).
+    let adjusted_start = {
+        let mut pos = raw_keep_start.min(buffer.len());
+        while pos > 0 && !buffer.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        pos
+    };
+
+    // Intentamos refinar el corte buscando el último '\n'.
+    // Lo usamos SOLO si el resultado final queda dentro del límite;
+    // si el '\n' está tan atrás que el buffer resultante seguiría superando
+    // MAX_OUTPUT_BYTES, cortamos en adjusted_start aunque eso parta una línea.
+    let split = if let Some(nl_idx) = buffer[..adjusted_start].rfind('\n') {
+        let newline_split = nl_idx + 1;
+        let cola_len = buffer.len() - newline_split;
+        let total_tras_recorte = cola_len + ARCHIVE_NOTICE.len();
+
+        if total_tras_recorte <= MAX_OUTPUT_BYTES {
+            newline_split // corte limpio y dentro del límite
+        } else {
+            adjusted_start // '\n' muy atrás: cortamos igualmente
+        }
+    } else {
+        adjusted_start // sin '\n': cortamos en la char boundary
+    };
+
+    Some(split)
+}
+
+/// Recorta `buffer` si supera `MAX_OUTPUT_BYTES`, inserta el aviso de sistema
+/// al principio y retorna el texto archivado (la parte descartada).
+///
+/// **Invariante:** `buffer.len() <= MAX_OUTPUT_BYTES` al retornar.
+/// Retorna `None` si no fue necesario recortar.
+pub fn archive_old_output(buffer: &mut String) -> Option<String> {
+    let split = archive_split_index(buffer)?;
+
+    let archived = buffer[..split].to_string();
+    let cola = buffer[split..].to_string();
+
+    buffer.clear();
+    buffer.push_str(ARCHIVE_NOTICE);
+    buffer.push_str(&cola);
+
+    debug_assert!(
+        buffer.len() <= MAX_OUTPUT_BYTES,
+        "BUG: buffer quedó en {} bytes tras el recorte (máx {})",
+        buffer.len(),
+        MAX_OUTPUT_BYTES
+    );
+
+    Some(archived)
+}
+
+// ── Tests unitarios ───────────────────────────────────────────────────────────
+//
+// Los tests llaman a las funciones libres archive_split_index y
+// archive_old_output directamente, no a una copia local. Si la lógica de
+// producción cambia, los tests lo detectan.
+//
+// Ejecutar con:  cargo test -p c2_server agente
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ARCHIVE_NOTICE, Agente, MAX_OUTPUT_BYTES, archive_old_output, archive_split_index,
+    };
+    use std::collections::VecDeque;
+
+    /// Construye un Agente mínimo para tests de buffer, sin red real.
+    fn test_agente() -> Agente {
+        let (tx_out, _rx_out) = tokio::sync::mpsc::channel(1);
+
+        Agente {
+            id: crate::conn::ConnId::test(1),
+            ip: "127.0.0.1:1".to_string(),
+            tx_out,
+            nombre: "test".to_string(),
+            backup_nombre: None,
+            terminal_output: String::new(),
+            terminal_input: String::new(),
+            cursor_pos: 0,
+            scroll_offset: 0,
+            auto_scroll: true,
+            ai_response: String::new(),
+            ai_loading: false,
+            binary_mode: false,
+            history: VecDeque::new(),
+            history_index: 0,
+            ai_code_blocks: Vec::new(),
+            ai_code_selection: usize::MAX,
+            ai_clipboard_feedback: None,
+            ai_context: String::new(),
+            ai_scroll_offset: 0,
+            ai_auto_scroll: true,
+            pending_archive: String::new(),
+        }
+    }
+
+    #[test]
+    fn push_output_mantiene_limite_y_acumula_archivo() {
+        let mut agente = test_agente();
+
+        agente.push_output(&"a".repeat(MAX_OUTPUT_BYTES + 10));
+
+        assert!(
+            agente.terminal_output.len() <= MAX_OUTPUT_BYTES,
+            "buffer quedó en {} bytes",
+            agente.terminal_output.len()
+        );
+
+        let archived = agente
+            .take_pending_archive()
+            .expect("el recorte debe dejar texto pendiente");
+        assert!(!archived.is_empty());
+        assert!(agente.take_pending_archive().is_none());
+    }
+
+    #[test]
+    fn aviso_binario_tambien_respeta_limite() {
+        let mut agente = test_agente();
+
+        // Llenamos el buffer justo hasta el límite, sin recorte.
+        agente.push_output(&"x".repeat(MAX_OUTPUT_BYTES));
+        assert_eq!(agente.terminal_output.len(), MAX_OUTPUT_BYTES);
+
+        // El aviso binario empuja el buffer sobre el límite y debe recortarse.
+        agente.append_terminal_output(b"\0");
+
+        assert!(
+            agente.terminal_output.len() <= MAX_OUTPUT_BYTES,
+            "buffer quedó en {} bytes",
+            agente.terminal_output.len()
+        );
+        assert!(agente.binary_mode);
+        assert!(agente.take_pending_archive().is_some());
+    }
+
+    // ── Test 1: dentro del límite → no recorta ────────────────────────────
+    #[test]
+    fn no_recorta_si_esta_dentro_del_limite() {
+        let buffer = "a".repeat(MAX_OUTPUT_BYTES);
+        assert!(
+            archive_split_index(&buffer).is_none(),
+            "No debe recortar con len == MAX_OUTPUT_BYTES"
+        );
+    }
+
+    // ── Test 2: un byte sobre el límite → recorta ─────────────────────────
+    #[test]
+    fn recorta_con_un_byte_de_exceso() {
+        let buffer = "a".repeat(MAX_OUTPUT_BYTES + 1);
+        assert!(
+            archive_split_index(&buffer).is_some(),
+            "Debe recortar con len == MAX_OUTPUT_BYTES + 1"
+        );
+    }
+
+    // ── Test 3: invariante de tamaño en los tres casos críticos ──────────
+    //
+    // Este test fallaría con la implementación anterior porque:
+    // - Caso A: '\n' al principio → rfind lo encontraba y el buffer final
+    //   quedaba casi tan grande como el original (> MAX_OUTPUT_BYTES).
+    // - Caso B: sin '\n' → split_byte = 0 → no recortaba nada.
+    #[test]
+    fn buffer_queda_dentro_del_limite_siempre() {
+        // Caso A: único '\n' muy atrás (peor caso del bug original)
+        let mut buffer_a = format!("x\n{}", "a".repeat(MAX_OUTPUT_BYTES));
+        archive_old_output(&mut buffer_a).expect("debe archivar");
+        assert!(
+            buffer_a.len() <= MAX_OUTPUT_BYTES,
+            "CASO A: buffer quedó en {} bytes (máx {})",
+            buffer_a.len(),
+            MAX_OUTPUT_BYTES
+        );
+
+        // Caso B: sin ningún '\n'
+        let mut buffer_b = "z".repeat(MAX_OUTPUT_BYTES + 10_000);
+        archive_old_output(&mut buffer_b).expect("debe archivar");
+        assert!(
+            buffer_b.len() <= MAX_OUTPUT_BYTES,
+            "CASO B: buffer quedó en {} bytes (máx {})",
+            buffer_b.len(),
+            MAX_OUTPUT_BYTES
+        );
+
+        // Caso C: muchos '\n' normales (caso habitual)
+        let mut buffer_c = "output de ls -la\n".repeat(3_500); // ~60 KB → supera limite
+        // aseguramos que supere el límite
+        buffer_c.push_str(&"extra".repeat(10_000));
+        archive_old_output(&mut buffer_c).expect("debe archivar");
+        assert!(
+            buffer_c.len() <= MAX_OUTPUT_BYTES,
+            "CASO C: buffer quedó en {} bytes (máx {})",
+            buffer_c.len(),
+            MAX_OUTPUT_BYTES
+        );
+    }
+
+    // ── Test 4: UTF-8 multibyte sin ningún '\n' ───────────────────────────
+    //
+    // "中" ocupa 3 bytes. `len - KEEP_OUTPUT_BYTES` puede caer en el byte 1
+    // ó 2 de un carácter, lo que causaba panic con `buffer[..offset]`.
+    #[test]
+    fn multibyte_sin_newline_no_panica_y_queda_dentro_del_limite() {
+        // 7000 * 18 bytes = 126_000 bytes, sin ningún '\n'
+        let mut buffer = "中文字符测试".repeat(7_000);
+        assert!(buffer.len() > MAX_OUTPUT_BYTES);
+        assert!(!buffer.contains('\n'));
+
+        let archived = archive_old_output(&mut buffer).expect("debe archivar");
+
+        // Si llegamos aquí sin panic, el slice fue seguro.
+        assert!(!archived.is_empty());
+        assert!(buffer.len() <= MAX_OUTPUT_BYTES);
+        // Ambas partes son UTF-8 válido (invariante de String, pero lo hacemos explícito)
+        assert!(std::str::from_utf8(archived.as_bytes()).is_ok());
+        assert!(std::str::from_utf8(buffer.as_bytes()).is_ok());
+    }
+
+    // ── Test 5: offset exactamente en medio de un carácter multibyte ──────
+    //
+    // 33334 * 3 = 100_002 bytes; + '!' = 100_003 bytes.
+    // 100_003 - 50_000 = 50_003; 50_003 % 3 = 2 → byte 2 (interior) de "中".
+    #[test]
+    fn offset_en_medio_de_multibyte_no_panica() {
+        let mut buffer = "中".repeat(33_334);
+        buffer.push('!');
+        assert!(buffer.len() > MAX_OUTPUT_BYTES);
+
+        let result = archive_old_output(&mut buffer);
+
+        assert!(result.is_some());
+        assert!(buffer.len() <= MAX_OUTPUT_BYTES);
+    }
+
+    // ── Test 6: el aviso aparece al principio del buffer recortado ────────
+    #[test]
+    fn aviso_esta_presente_despues_del_recorte() {
+        let mut buffer = "a".repeat(MAX_OUTPUT_BYTES + 1);
+        archive_old_output(&mut buffer).unwrap();
+        // ARCHIVE_NOTICE tiene espacios de indentación al inicio de las líneas 2 y 3;
+        // verificamos solo la primera línea que es la más distintiva.
+        assert!(
+            buffer.starts_with("[!] [SISTEMA] Buffer"),
+            "El aviso debe aparecer al principio del buffer recortado"
+        );
+    }
+
+    // ── Test 7: múltiples recortes consecutivos ───────────────────────────
+    //
+    // Simula un agente que manda datos en chunks continuos.
+    // Cada vez que el buffer supera el límite se recorta.
+    #[test]
+    fn multiples_recortes_consecutivos_mantienen_invariante() {
+        let mut buffer = String::new();
+
+        for i in 0..20 {
+            // Cada chunk agrega ~15 KB de texto ASCII
+            let chunk = format!("chunk_{:03}_datos_de_red_", i).repeat(600);
+            buffer.push_str(&chunk);
+
+            if buffer.len() > MAX_OUTPUT_BYTES {
+                archive_old_output(&mut buffer);
+            }
+
+            assert!(
+                buffer.len() <= MAX_OUTPUT_BYTES,
+                "Tras chunk {i}: buffer quedó en {} bytes",
+                buffer.len()
+            );
+        }
+    }
+
+    // ── Test 8: archive_split_index garantiza que la cola + aviso caben ───
+    #[test]
+    fn split_index_garantiza_que_la_cola_mas_aviso_caben() {
+        let buffer = format!("x\n{}", "y".repeat(MAX_OUTPUT_BYTES));
+        let split = archive_split_index(&buffer).expect("debe haber split");
+
+        let cola_len = buffer.len() - split;
+        let total = cola_len + ARCHIVE_NOTICE.len();
+
+        assert!(
+            total <= MAX_OUTPUT_BYTES,
+            "cola ({cola_len}) + aviso ({}) = {total} > {MAX_OUTPUT_BYTES}",
+            ARCHIVE_NOTICE.len()
+        );
     }
 }

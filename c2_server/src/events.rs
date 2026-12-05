@@ -42,11 +42,7 @@ fn mouse_en_panel_ia(mouse_col: u16, mouse_row: u16, layout: &LayoutRects) -> bo
 // MANEJADOR DE RATÓN
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub async fn handle_mouse(
-    app: &mut App,
-    mouse: MouseEvent,
-    layout: &LayoutRects,
-) -> EventOutcome {
+pub async fn handle_mouse(app: &mut App, mouse: MouseEvent, layout: &LayoutRects) -> EventOutcome {
     match mouse.kind {
         // ── Rueda arriba ──────────────────────────────────────────────────
         event::MouseEventKind::ScrollUp => {
@@ -138,12 +134,7 @@ pub async fn handle_mouse(
                     .map(|a| (a.ai_scroll_offset, layout.ai_feedback_offset))
                     .unwrap_or((0, 0));
 
-                let hit = layout.hit_test_code_block(
-                    mouse.column,
-                    mouse.row,
-                    scroll,
-                    feedback_off,
-                );
+                let hit = layout.hit_test_code_block(mouse.column, mouse.row, scroll, feedback_off);
 
                 if let Some(agente) = app.current_agent_mut() {
                     match hit {
@@ -171,10 +162,8 @@ pub async fn handle_mouse(
 
                     if dentro {
                         if let Some(agente) = app.current_agent_mut() {
-                            if let Err(e) = agente.send_input().await {
-                                agente
-                                    .terminal_output
-                                    .push_str(&format!("[!] Error de envío: {e}\n"));
+                            if let Err(e) = agente.send_command() {
+                                agente.push_output(&format!("[!] Error de envío: {e}\n"));
                             }
                         }
                         app.force_cursor_visible();
@@ -192,12 +181,9 @@ pub async fn handle_mouse(
                     .map(|a| (a.ai_scroll_offset, layout.ai_feedback_offset))
                     .unwrap_or((0, 0));
 
-                if let Some(idx) = layout.hit_test_code_block(
-                    mouse.column,
-                    mouse.row,
-                    scroll,
-                    feedback_off,
-                ) {
+                if let Some(idx) =
+                    layout.hit_test_code_block(mouse.column, mouse.row, scroll, feedback_off)
+                {
                     let code_opt = app
                         .current_agent()
                         .and_then(|a| a.ai_code_blocks.get(idx).cloned());
@@ -333,10 +319,8 @@ async fn handle_action(app: &mut App, action: Action) -> EventOutcome {
 
         Action::Send => {
             if let Some(agente) = app.current_agent_mut() {
-                if let Err(e) = agente.send_input().await {
-                    agente
-                        .terminal_output
-                        .push_str(&format!("[!] Error de envío: {e}\n"));
+                if let Err(e) = agente.send_command() {
+                    agente.push_output(&format!("[!] Error de envío: {e}\n"));
                 }
             }
             app.force_cursor_visible();
@@ -396,9 +380,7 @@ async fn handle_action(app: &mut App, action: Action) -> EventOutcome {
         }
 
         Action::SelectNext => {
-            if !app.agentes.is_empty()
-                && app.agente_seleccionado < app.agentes.len() - 1
-            {
+            if !app.agentes.is_empty() && app.agente_seleccionado < app.agentes.len() - 1 {
                 app.agente_seleccionado += 1;
             }
         }
