@@ -1,22 +1,445 @@
+// src/ui.rs
+
 use crate::agente::NO_CODE_SELECTION;
-use crate::app::{App, VisualCodeBlock};
+use crate::app::{App, LayoutRects, VisualCodeBlock};
 use crate::markdown::{render_markdown_with_ranges, CodeBlockRange};
 use crate::theme::Theme;
 use ratatui::{prelude::*, widgets::*};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SCROLL HELPERS
+// PUNTO DE ENTRADA
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Renderiza toda la UI y retorna los Rects calculados en este frame.
+/// El caller (main.rs) guarda el `LayoutRects` retornado y lo pasa a los
+/// event handlers en el siguiente ciclo.
+pub fn draw(f: &mut Frame, app: &App) -> LayoutRects {
+    let mut layout = LayoutRects::default();
+
+    // Layout principal: 2 o 3 columnas según si el panel IA está visible
+    let columnas = if app.show_ai_panel {
+        Layout::horizontal([
+            Constraint::Percentage(18),
+            Constraint::Percentage(52),
+            Constraint::Percentage(30),
+        ])
+        .split(f.area())
+    } else {
+        Layout::horizontal([Constraint::Percentage(20), Constraint::Percentage(80)])
+            .split(f.area())
+    };
+
+    draw_agents_panel(f, app, columnas[0]);
+    draw_terminal_panel(f, app, columnas[1], &mut layout);
+
+    if app.show_ai_panel {
+        let ai_area = columnas[2];
+        draw_ai_panel(f, app, ai_area, &mut layout);
+    }
+
+    if app.renaming {
+        draw_rename_popup(f, app);
+    }
+
+    layout
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PANEL IZQUIERDO: lista de agentes
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn draw_agents_panel(f: &mut Frame, app: &App, area: Rect) {
+    let theme = &app.theme;
+    let max_width = area.width.saturating_sub(4) as usize;
+
+    let items: Vec<ListItem> = app
+        .agentes
+        .iter()
+        .map(|agente| ListItem::new(wrap_text(&agente.nombre, max_width)))
+        .collect();
+
+    let lista = List::new(items)
+        .block(
+            Block::bordered()
+                .border_style(theme.border)
+                .title(Span::styled(" Agentes ", theme.title)),
+        )
+        .highlight_style(theme.highlight)
+        .highlight_symbol("> ");
+
+    let mut list_state = ListState::default();
+    if !app.agentes.is_empty() {
+        list_state.select(Some(app.agente_seleccionado));
+    }
+
+    f.render_stateful_widget(lista, area, &mut list_state);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PANEL CENTRAL: terminal output + input + botón enviar
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn draw_terminal_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects) {
+    let theme = &app.theme;
+
+    if app.agentes.is_empty() {
+        draw_banner(f, app, area);
+        return;
+    }
+
+    // Ancho interior del input (descontamos bordes y el botón de 12 chars)
+    let input_inner_width = area
+        .width
+        .saturating_sub(12)
+        .saturating_sub(2)
+        .max(1) as usize;
+
+    // Calculamos la altura del input según cuántas líneas visuales ocupa
+    let input_line_count = app
+        .current_agent()
+        .map(|a| {
+            let (_, count) = build_input_lines(
+                &a.terminal_input,
+                a.cursor_pos,
+                input_inner_width,
+                theme,
+                false,
+            );
+            count
+        })
+        .unwrap_or(1);
+
+    let input_height = (input_line_count as u16 + 2).clamp(3, 10);
+
+    let sub_areas =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(input_height)]).split(area);
+
+    let output_area = sub_areas[0];
+    let input_area = sub_areas[1];
+
+    layout.output_rect = Some(output_area);
+
+    draw_terminal_output(f, app, output_area, theme);
+    draw_input_row(f, app, input_area, input_inner_width, layout, theme);
+}
+
+fn draw_banner(f: &mut Frame, app: &App, area: Rect) {
+    let theme = &app.theme;
+    f.render_widget(
+        Paragraph::new(app.current_terminal_output())
+            .block(
+                Block::bordered()
+                    .border_style(theme.border)
+                    .title(Span::styled(" Terminal ", theme.title)),
+            )
+            .style(theme.banner)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_terminal_output(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
+    let agente = match app.current_agent() {
+        Some(a) => a,
+        None => {
+            draw_banner(f, app, area);
+            return;
+        }
+    };
+
+    // Cuando auto_scroll está activo, mostramos siempre el final del output
+    let display_scroll = if agente.auto_scroll {
+        compute_max_scroll(&agente.terminal_output, area)
+    } else {
+        agente.scroll_offset
+    };
+
+    // Construimos las líneas estilizadas. Truncamos a 300 chars por línea
+    // para evitar un wrap costoso en la CPU.
+    let lines: Vec<Line> = agente
+        .terminal_output
+        .split('\n')
+        .map(|line| {
+            let linea_segura = if line.chars().count() > 300 {
+                let truncada: String = line.chars().take(300).collect();
+                format!("{truncada}... [truncado]")
+            } else {
+                line.to_string()
+            };
+            style_output_line(&linea_segura, theme)
+        })
+        .collect();
+
+    // Hint de Ctrl+B en la barra inferior del bloque terminal
+    let bottom_title = build_prefix_hint(app, theme);
+
+    f.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(
+                Block::bordered()
+                    .border_style(theme.border)
+                    .title(Span::styled(" Terminal ", theme.title))
+                    .title_bottom(bottom_title),
+            )
+            // Sin wrap: ratatui dibuja la línea y la corta si se pasa.
+            // Evita el cálculo de puntos de corte que quema CPU.
+            .scroll((display_scroll, 0)),
+        area,
+    );
+}
+
+fn draw_input_row(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    input_inner_width: usize,
+    layout: &mut LayoutRects,
+    theme: &Theme,
+) {
+    let sub_areas =
+        Layout::horizontal([Constraint::Min(10), Constraint::Length(12)]).split(area);
+
+    let input_area = sub_areas[0];
+    let button_area = sub_areas[1];
+
+    layout.send_button_rect = Some(button_area);
+
+    // Widget de input con cursor inline
+    let input_widget = if let Some(agente) = app.current_agent() {
+        let (lines, _) = build_input_lines(
+            &agente.terminal_input,
+            agente.cursor_pos,
+            input_inner_width,
+            theme,
+            app.cursor_visible,
+        );
+        Paragraph::new(Text::from(lines))
+    } else {
+        Paragraph::new("")
+    };
+
+    f.render_widget(
+        input_widget.block(
+            Block::bordered()
+                .border_style(theme.border)
+                .title(Span::styled(" Input ", theme.title)),
+        ),
+        input_area,
+    );
+
+    // Botón Enviar
+    f.render_widget(
+        Paragraph::new(Span::styled(" Enviar ", theme.button))
+            .block(
+                Block::bordered()
+                    .border_style(theme.border)
+                    .title(Span::styled(" Acción ", theme.title)),
+            )
+            .alignment(Alignment::Center),
+        button_area,
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PANEL DERECHO: análisis de IA
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects) {
+    let theme = &app.theme;
+
+    let agente = match app.current_agent() {
+        Some(a) => a,
+        None => {
+            // Sin agente seleccionado: mostramos placeholder y limpiamos el layout
+            layout.ai_panel_rect = None;
+            layout.ai_code_layout = Vec::new();
+            let bloque = Block::bordered()
+                .border_style(theme.border)
+                .title(Span::styled(" IA ", theme.title));
+            f.render_widget(
+                Paragraph::new(" Sin agente seleccionado.")
+                    .block(bloque)
+                    .style(theme.help)
+                    .wrap(Wrap { trim: true }),
+                area,
+            );
+            return;
+        }
+    };
+
+    layout.ai_panel_rect = Some(area);
+
+    let cargando = agente.ai_loading;
+    let (title_style, border_style) = if cargando {
+        (theme.ai_loading, theme.ai_loading)
+    } else {
+        (theme.title, theme.border)
+    };
+
+    let titulo_texto = if cargando {
+        format!(" IA {} ", spinner_char())
+    } else {
+        " IA ".to_string()
+    };
+
+    let bloque = Block::bordered()
+        .border_style(border_style)
+        .title(Span::styled(titulo_texto, title_style));
+
+    if cargando {
+        // Mientras carga mostramos un spinner y el último análisis (si hay)
+        layout.ai_code_layout = Vec::new();
+        let preview = if agente.ai_response.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n── Análisis anterior ──\n{}", agente.ai_response)
+        };
+        f.render_widget(
+            Paragraph::new(format!(
+                "{} Analizando salida del agente...{}",
+                spinner_char(),
+                preview
+            ))
+            .block(bloque)
+            .style(theme.ai_loading)
+            .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
+
+    if agente.ai_response.is_empty() {
+        // Sin análisis previo
+        layout.ai_code_layout = Vec::new();
+        f.render_widget(
+            Paragraph::new(format!(
+                " Sin análisis.\n\n Presioná {} → {} para analizar la salida del agente seleccionado.",
+                display_key(&app.key_prefix),
+                display_key(&app.key_analyze),
+            ))
+            .block(bloque)
+            .style(theme.help)
+            .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
+
+    if agente.ai_response.starts_with("[Error IA]") {
+        // Error de la API de IA
+        layout.ai_code_layout = Vec::new();
+        f.render_widget(
+            Paragraph::new(agente.ai_response.clone())
+                .block(bloque)
+                .style(theme.error)
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
+
+    // Respuesta normal con markdown renderizado
+    let selected_block = if agente.ai_code_selection == NO_CODE_SELECTION {
+        None
+    } else {
+        Some(agente.ai_code_selection)
+    };
+
+    let (md_text, ranges) = render_markdown_with_ranges(&agente.ai_response, theme, selected_block);
+
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let visual_blocks = logical_to_visual(&md_text, &ranges, inner_width);
+    layout.ai_code_layout = visual_blocks;
+
+    // Feedback de clipboard encima del análisis (si hay)
+    let cuerpo = if let Some(ref feedback) = agente.ai_clipboard_feedback {
+        let estilo = if feedback.starts_with('✗') {
+            theme.error
+        } else {
+            theme.success
+        };
+        let mut lineas = vec![
+            Line::from(Span::styled(feedback.clone(), estilo)),
+            Line::from(""),
+        ];
+        lineas.extend(md_text.lines);
+        Text::from(lineas)
+    } else {
+        md_text
+    };
+
+    f.render_widget(
+        Paragraph::new(cuerpo).block(bloque).wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POPUP: renombrar agente
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn draw_rename_popup(f: &mut Frame, app: &App) {
+    let theme = &app.theme;
+
+    // Oscurecemos el fondo
+    f.render_widget(
+        Block::default().style(Style::default().bg(Color::DarkGray)),
+        f.area(),
+    );
+
+    let nombre_con_cursor = app
+        .current_agent()
+        .map(|a| format!("{}_", a.nombre))
+        .unwrap_or_default();
+
+    let titulo = " Renombrar Agente (Enter: guardar, Esc: cancelar) ";
+    let ancho_max = (f.area().width as f32 * 0.8) as u16;
+    let ancho_titulo = titulo.len() as u16 + 4;
+    let ancho_texto = nombre_con_cursor.len() as u16 + 4;
+    let ancho_popup = ancho_texto.max(ancho_titulo).min(ancho_max);
+
+    let ancho_interno = ancho_popup.saturating_sub(2);
+    let lineas = if ancho_interno > 0 {
+        (nombre_con_cursor.len() as u16 + ancho_interno - 1) / ancho_interno
+    } else {
+        1
+    };
+    let alto_popup = lineas + 2;
+
+    let area = centered_rect_abs(ancho_popup, alto_popup, f.area());
+    f.render_widget(Clear, area);
+
+    f.render_widget(
+        Paragraph::new(nombre_con_cursor)
+            .block(
+                Block::bordered()
+                    .border_style(theme.border)
+                    .title(Span::styled(titulo, theme.title))
+                    .style(Style::default().bg(Color::Rgb(10, 12, 20))),
+            )
+            .style(theme.input_text)
+            .alignment(Alignment::Left)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SCROLL
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Calcula el offset de scroll máximo (en filas) para un Paragraph renderizado
-/// con `Wrap { trim: false }`, dado el texto completo y el Rect del bloque
+/// con scroll sin wrap, dado el texto completo y el Rect del bloque
 /// (que incluye bordes de 1 celda por lado).
 pub(crate) fn compute_max_scroll(text: &str, rect: Rect) -> u16 {
     let inner_width = rect.width.saturating_sub(2) as usize;
     let inner_height = rect.height.saturating_sub(2);
+
     if inner_width == 0 {
         return 0;
     }
+
     let total_lines: u16 = text
         .split('\n')
         .map(|line| {
@@ -24,20 +447,20 @@ pub(crate) fn compute_max_scroll(text: &str, rect: Rect) -> u16 {
                 1u16
             } else {
                 let n = line.chars().count();
-                u16::try_from((n + inner_width - 1) / inner_width)
-                    .unwrap_or(u16::MAX / 2)
+                u16::try_from((n + inner_width - 1) / inner_width).unwrap_or(u16::MAX / 2)
             }
         })
         .fold(0u16, |acc, l| acc.saturating_add(l));
+
     total_lines.saturating_sub(inner_height)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// AI CODE BLOCK LAYOUT HELPERS
+// LAYOUT DE BLOQUES DE CÓDIGO (hit-testing en el panel IA)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Calcula cuántas filas visuales ocupa una línea lógica con el mismo
-/// algoritmo que ratatui usa para Wrap { trim: true }.
+/// Calcula cuántas filas visuales ocupa una línea lógica
+/// con el mismo algoritmo que ratatui usa para Wrap { trim: true }.
 fn visual_height(line: &str, width: usize) -> u16 {
     if width == 0 {
         return 1;
@@ -56,26 +479,26 @@ fn logical_to_visual(
     inner_width: usize,
 ) -> Vec<VisualCodeBlock> {
     // Pre-calculamos la fila visual de inicio de cada línea lógica
-    let mut visual_starts = Vec::with_capacity(text.lines.len() + 1);
-    let mut acc: u16 = 0;
-    for line in &text.lines {
-        visual_starts.push(acc);
-        // Concatenamos el contenido de los spans para medir longitud
-        let content: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        acc = acc.saturating_add(visual_height(&content, inner_width));
+    let mut visual_starts: Vec<u16> = Vec::with_capacity(text.lines.len() + 1);
+    let mut acumulado: u16 = 0;
+
+    for linea in &text.lines {
+        visual_starts.push(acumulado);
+        let contenido: String = linea.spans.iter().map(|s| s.content.as_ref()).collect();
+        acumulado = acumulado.saturating_add(visual_height(&contenido, inner_width));
     }
-    visual_starts.push(acc); // end sentinel
+    visual_starts.push(acumulado); // centinela final
 
     ranges
         .iter()
-        .filter_map(|r| {
-            if r.start_line >= visual_starts.len() - 1 {
+        .filter_map(|rango| {
+            if rango.start_line >= visual_starts.len() - 1 {
                 return None;
             }
-            let start = visual_starts[r.start_line];
-            let end = visual_starts.get(r.end_line).copied().unwrap_or(acc);
+            let start = visual_starts[rango.start_line];
+            let end = visual_starts.get(rango.end_line).copied().unwrap_or(acumulado);
             Some(VisualCodeBlock {
-                index: r.index,
+                index: rango.index,
                 start_row: start,
                 end_row: end,
             })
@@ -84,10 +507,9 @@ fn logical_to_visual(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SPINNER (animación de carga de la IA)
+// SPINNER
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Devuelve el frame de spinner correspondiente al instante actual.
 fn spinner_char() -> &'static str {
     const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
     let ms = std::time::SystemTime::now()
@@ -98,369 +520,38 @@ fn spinner_char() -> &'static str {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DRAW
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Punto de entrada del render.
-pub fn draw(f: &mut Frame, app: &App) {
-    let theme = &app.theme;
-    app.send_button_rect.set(None);
-    app.ai_panel_rect.set(None);
-    app.ai_code_layout.set(Vec::new());
-
-    // ── Layout principal ──────────────────────────────────────────────────────
-    let chunks = if app.show_ai_panel {
-        Layout::horizontal([
-            Constraint::Percentage(18),
-            Constraint::Percentage(52),
-            Constraint::Percentage(30),
-        ])
-        .split(f.area())
-    } else {
-        Layout::horizontal([Constraint::Percentage(20), Constraint::Percentage(80)])
-            .split(f.area())
-    };
-
-    // ── PANEL IZQUIERDO: lista de agentes ─────────────────────────────────────
-    let max_width = chunks[0].width.saturating_sub(4) as usize;
-
-    let items: Vec<ListItem> = app
-        .agentes
-        .iter()
-        .map(|agente| ListItem::new(wrap_text(&agente.nombre, max_width)))
-        .collect();
-
-    let agentes_list = List::new(items)
-        .block(
-            Block::bordered()
-                .border_style(theme.border)
-                .title(Span::styled(" Agentes ", theme.title)),
-        )
-        .highlight_style(theme.highlight)
-        .highlight_symbol("> ");
-
-    let mut list_state = ListState::default();
-    if !app.agentes.is_empty() {
-        list_state.select(Some(app.agente_seleccionado));
-    }
-    f.render_stateful_widget(agentes_list, chunks[0], &mut list_state);
-
-    // ── PANEL CENTRAL ─────────────────────────────────────────────────────────
-    if app.agentes.is_empty() {
-        // Sin agentes: banner de bienvenida
-        f.render_widget(
-            Paragraph::new(app.current_terminal_output())
-                .block(
-                    Block::bordered()
-                        .border_style(theme.border)
-                        .title(Span::styled(" Terminal ", theme.title)),
-                )
-                .style(theme.banner)
-                .alignment(Alignment::Center)
-                .wrap(Wrap { trim: false }),
-            chunks[1],
-        );
-    } else {
-        // ── Ancho interior del input (para calcular el wrap manual) ───────────
-        let input_inner_width = chunks[1]
-            .width
-            .saturating_sub(12)
-            .saturating_sub(2)
-            .max(1) as usize;
-
-        // ── Altura dinámica del input (basada en líneas VISUALES) ─────────────
-        let (_, input_lines_count) = app
-            .current_agent()
-            .map(|a| {
-                build_input_lines(
-                    &a.terminal_input,
-                    a.cursor_pos,
-                    input_inner_width,
-                    theme,
-                    false,
-                )
-            })
-            .unwrap_or((vec![], 1));
-
-        let input_height = (input_lines_count as u16 + 2).clamp(3, 10);
-
-        let center_chunks =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(input_height)])
-                .split(chunks[1]);
-
-        app.output_rect.set(Some(center_chunks[0]));
-
-        // ── Hint Ctrl+B en la barra inferior del bloque terminal ──────────────
-        let bottom_title = if app.ctrl_b_prefix {
-            let prev = display_key(&app.key_select_prev);
-            let next = display_key(&app.key_select_next);
-            let rename = display_key(&app.key_rename);
-            let analyze = display_key(&app.key_analyze);
-            let toggle = display_key(&app.key_toggle_ai);
-            let theme_key = display_key(&app.key_theme);
-            let prefix = display_key(&app.key_prefix);
-            Line::from(vec![
-                Span::styled(format!(" {prefix}: "), theme.help_key),
-                Span::styled(format!("{prev}/{next}"), theme.help_key),
-                Span::styled(" Agente | ", theme.help),
-                Span::styled(rename, theme.help_key),
-                Span::styled(" Renombrar | ", theme.help),
-                Span::styled(analyze, theme.help_key),
-                Span::styled(" Analizar | ", theme.help),
-                Span::styled(toggle, theme.help_key),
-                Span::styled(" IA | ", theme.help),
-                Span::styled(theme_key, theme.help_key),
-                Span::styled(format!(" Tema ({}) ", theme.name), theme.help),
-            ])
-        } else {
-            Line::from("")
-        };
-
-        // ── Terminal output ───────────────────────────────────────────────────
-        let terminal_widget = if let Some(agente) = app.current_agent() {
-            let display_scroll = if agente.auto_scroll {
-                compute_max_scroll(&agente.terminal_output, center_chunks[0])
-            } else {
-                agente.scroll_offset
-            };
-
-            let lines: Vec<Line> = agente
-                .terminal_output
-                .split('\n')
-                .map(|line| {
-                    // Truncamos a 300 caracteres. Es más que suficiente para ver
-                    // cualquier cosa en la terminal. Evita el cálculo de wrap.
-                    let safe_line = if line.chars().count() > 300 {
-                        let mut s: String = line.chars().take(300).collect();
-                        s.push_str("... [truncado]");
-                        s
-                    } else {
-                        line.to_string()
-                    };
-                    style_output_line(&safe_line, theme)
-                })
-                .collect();
-
-            Paragraph::new(Text::from(lines))
-                .block(
-                    Block::bordered()
-                        .border_style(theme.border)
-                        .title(Span::styled(" Terminal ", theme.title))
-                        .title_bottom(bottom_title),
-                )
-                // ¡QUITAMOS EL WRAP! Ratatui dibuja la línea y si se pasa, la corta.
-                // Sin esto, la CPU se quema calculando los puntos de corte.
-                .scroll((display_scroll, 0))
-        } else {
-            Paragraph::new(app.current_terminal_output())
-                .block(
-                    Block::bordered()
-                        .border_style(theme.border)
-                        .title(Span::styled(" Terminal ", theme.title)),
-                )
-                .style(theme.banner)
-                .alignment(Alignment::Center)
-                .wrap(Wrap { trim: false })
-        };
-        f.render_widget(terminal_widget, center_chunks[0]);
-
-        // ── Sub-layout inferior: input + botón ────────────────────────────────
-        let input_and_button =
-            Layout::horizontal([Constraint::Min(10), Constraint::Length(12)])
-                .split(center_chunks[1]);
-
-        app.send_button_rect.set(Some(input_and_button[1]));
-
-        // ── Widget de input con cursor inline ─────────────────────────────────
-        let input_widget = if let Some(agente) = app.current_agent() {
-            let (lines, _) = build_input_lines(
-                &agente.terminal_input,
-                agente.cursor_pos,
-                input_inner_width,
-                theme,
-                app.cursor_visible,
-            );
-            Paragraph::new(Text::from(lines))
-        } else {
-            Paragraph::new("")
-        };
-
-        f.render_widget(
-            input_widget.block(
-                Block::bordered()
-                    .border_style(theme.border)
-                    .title(Span::styled(" Input ", theme.title)),
-            ),
-            input_and_button[0],
-        );
-
-        // ── Botón Enviar ──────────────────────────────────────────────────────
-        f.render_widget(
-            Paragraph::new(Span::styled(" Enviar ", theme.button))
-                .block(
-                    Block::bordered()
-                        .border_style(theme.border)
-                        .title(Span::styled(" Acción ", theme.title)),
-                )
-                .alignment(Alignment::Center),
-            input_and_button[1],
-        );
-    }
-
-    // ── PANEL DERECHO: IA ─────────────────────────────────────────────────────
-    if app.show_ai_panel {
-        let ai_area = chunks[2];
-        app.ai_panel_rect.set(Some(ai_area));
-
-        let ai_loading = app.current_agent().map(|a| a.ai_loading).unwrap_or(false);
-
-        let (title_style, border_style) = if ai_loading {
-            (theme.ai_loading, theme.ai_loading)
-        } else {
-            (theme.title, theme.border)
-        };
-
-        let ai_title = if ai_loading {
-            format!(" IA {} ", spinner_char())
-        } else {
-            " IA ".to_string()
-        };
-
-        let ai_block = Block::bordered()
-            .border_style(border_style)
-            .title(Span::styled(ai_title, title_style));
-
-        let ai_widget = if let Some(agente) = app.current_agent() {
-            if agente.ai_loading {
-                app.ai_code_layout.set(Vec::new());
-                let preview = if agente.ai_response.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n\n── Análisis anterior ──\n{}", agente.ai_response)
-                };
-                Paragraph::new(format!(
-                    "{} Analizando salida del agente...{}",
-                    spinner_char(),
-                    preview
-                ))
-                .block(ai_block)
-                .style(theme.ai_loading)
-                .wrap(Wrap { trim: true })
-            } else if agente.ai_response.is_empty() {
-                app.ai_code_layout.set(Vec::new());
-                Paragraph::new(format!(
-                    " Sin análisis.\n\n Presioná {} → {} para analizar la salida del agente seleccionado.",
-                    display_key(&app.key_prefix),
-                    display_key(&app.key_analyze),
-                ))
-                .block(ai_block)
-                .style(theme.help)
-                .wrap(Wrap { trim: true })
-            } else if agente.ai_response.starts_with("[Error IA]") {
-                app.ai_code_layout.set(Vec::new());
-                Paragraph::new(agente.ai_response.clone())
-                    .block(ai_block)
-                    .style(theme.error)
-                    .wrap(Wrap { trim: true })
-            } else {
-                // Respuesta normal con markdown
-                let selected = if agente.ai_code_selection == NO_CODE_SELECTION {
-                    None
-                } else {
-                    Some(agente.ai_code_selection)
-                };
-
-                let (md_text, ranges) =
-                    render_markdown_with_ranges(&agente.ai_response, theme, selected);
-
-                let inner_width = ai_area.width.saturating_sub(2) as usize;
-                let visual = logical_to_visual(&md_text, &ranges, inner_width);
-                app.ai_code_layout.set(visual);
-
-                // Feedback de clipboard arriba del análisis, si hay.
-                let ai_body = if let Some(ref fb) = agente.ai_clipboard_feedback {
-                    let style = if fb.starts_with('✗') {
-                        theme.error
-                    } else {
-                        theme.success
-                    };
-                    let mut lines = vec![
-                        Line::from(Span::styled(fb.clone(), style)),
-                        Line::from(""),
-                    ];
-                    lines.extend(md_text.lines);
-                    Text::from(lines)
-                } else {
-                    md_text
-                };
-
-                Paragraph::new(ai_body)
-                    .block(ai_block)
-                    .wrap(Wrap { trim: true })
-            }
-        } else {
-            app.ai_panel_rect.set(None);
-            app.ai_code_layout.set(Vec::new());
-            Paragraph::new(" Sin agente seleccionado.")
-                .block(ai_block)
-                .style(theme.help)
-                .wrap(Wrap { trim: true })
-        };
-
-        f.render_widget(ai_widget, ai_area);
-    } else {
-        app.ai_panel_rect.set(None);
-        app.ai_code_layout.set(Vec::new());
-    }
-
-    // ── POPUP: renombrar agente ───────────────────────────────────────────────
-    if app.renaming {
-        f.render_widget(
-            Block::default().style(Style::default().bg(Color::DarkGray)),
-            f.area(),
-        );
-
-        let nombre_actual = app
-            .current_agent()
-            .map(|a| format!("{}_", a.nombre))
-            .unwrap_or_default();
-
-        let titulo = " Renombrar Agente (Enter: guardar, Esc: cancelar) ";
-        let ancho_max = (f.area().width as f32 * 0.8) as u16;
-        let ancho_titulo = titulo.len() as u16 + 4;
-        let ancho_texto = nombre_actual.len() as u16 + 4;
-        let ancho_popup = ancho_texto.max(ancho_titulo).min(ancho_max);
-
-        let ancho_interno = ancho_popup.saturating_sub(2);
-        let lineas = if ancho_interno > 0 {
-            (nombre_actual.len() as u16 + ancho_interno - 1) / ancho_interno
-        } else {
-            1
-        };
-        let alto_popup = lineas + 2;
-
-        let area = centered_rect_abs(ancho_popup, alto_popup, f.area());
-        f.render_widget(Clear, area);
-
-        f.render_widget(
-            Paragraph::new(nombre_actual)
-                .block(
-                    Block::bordered()
-                        .border_style(theme.border)
-                        .title(Span::styled(titulo, theme.title))
-                        .style(Style::default().bg(Color::Rgb(10, 12, 20))),
-                )
-                .style(theme.input_text)
-                .alignment(Alignment::Left)
-                .wrap(Wrap { trim: false }),
-            area,
-        );
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // FUNCIONES AUXILIARES
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Construye el hint de teclas que se muestra en la barra inferior del terminal
+/// cuando el usuario está esperando la segunda tecla del prefijo.
+fn build_prefix_hint<'a>(app: &App, theme: &Theme) -> Line<'a> {
+    if !app.ctrl_b_prefix {
+        return Line::from("");
+    }
+
+    let prev = display_key(&app.key_select_prev);
+    let next = display_key(&app.key_select_next);
+    let rename = display_key(&app.key_rename);
+    let analyze = display_key(&app.key_analyze);
+    let toggle = display_key(&app.key_toggle_ai);
+    let theme_key = display_key(&app.key_theme);
+    let prefix = display_key(&app.key_prefix);
+
+    Line::from(vec![
+        Span::styled(format!(" {prefix}: "), theme.help_key),
+        Span::styled(format!("{prev}/{next}"), theme.help_key),
+        Span::styled(" Agente | ", theme.help),
+        Span::styled(rename, theme.help_key),
+        Span::styled(" Renombrar | ", theme.help),
+        Span::styled(analyze, theme.help_key),
+        Span::styled(" Analizar | ", theme.help),
+        Span::styled(toggle, theme.help_key),
+        Span::styled(" IA | ", theme.help),
+        Span::styled(theme_key, theme.help_key),
+        Span::styled(format!(" Tema ({}) ", theme.name), theme.help),
+    ])
+}
 
 fn centered_rect_abs(width: u16, height: u16, r: Rect) -> Rect {
     let safe_w = width.min(r.width.saturating_sub(2)).max(12);
@@ -496,8 +587,8 @@ fn wrap_text(text: &str, width: usize) -> String {
 }
 
 fn display_key(s: &str) -> String {
-    let s = s.trim().to_lowercase();
-    match s.as_str() {
+    let normalizado = s.trim().to_lowercase();
+    match normalizado.as_str() {
         "up" => "↑".to_string(),
         "down" => "↓".to_string(),
         "left" => "←".to_string(),
@@ -506,10 +597,10 @@ fn display_key(s: &str) -> String {
         "enter" | "return" => "Enter".to_string(),
         "tab" => "Tab".to_string(),
         "space" => "Space".to_string(),
-        other if other.contains('+') => other
+        combo if combo.contains('+') => combo
             .split('+')
-            .map(|part| {
-                let p = part.trim();
+            .map(|parte| {
+                let p = parte.trim();
                 match p {
                     "ctrl" | "control" => "Ctrl".to_string(),
                     "alt" => "Alt".to_string(),
@@ -520,8 +611,8 @@ fn display_key(s: &str) -> String {
             })
             .collect::<Vec<_>>()
             .join("+"),
-        other if other.chars().count() == 1 => other.to_uppercase(),
-        other => other.to_string(),
+        una_tecla if una_tecla.chars().count() == 1 => una_tecla.to_uppercase(),
+        otra => otra.to_string(),
     }
 }
 
@@ -529,52 +620,63 @@ fn build_input_lines(
     text: &str,
     cursor_pos: usize,
     inner_width: usize,
-    theme: &crate::theme::Theme,
+    theme: &Theme,
     show_cursor: bool,
 ) -> (Vec<Line<'static>>, usize) {
     let inner_width = inner_width.max(3);
-    let cont_width = inner_width.saturating_sub(2); // "↪ " ocupa 2 columnas
+    // "↪ " ocupa 2 columnas
+    let continuation_width = inner_width.saturating_sub(2);
 
-    let mut lines = Vec::new();
+    let mut lines: Vec<Line> = Vec::new();
     let mut spans: Vec<Span> = Vec::new();
-    let mut used = 0;
-    let mut is_cont = false;
-    let mut cursor_drawn = false;
+    let mut columnas_usadas = 0usize;
+    let mut es_continuacion = false;
+    let mut cursor_dibujado = false;
 
     for (byte_i, c) in text.char_indices() {
         if c == '\n' {
-            if byte_i == cursor_pos && show_cursor && !cursor_drawn {
+            // Dibujamos el cursor si cae justo antes del salto de línea
+            if byte_i == cursor_pos && show_cursor && !cursor_dibujado {
                 spans.push(Span::styled(" ", theme.cursor));
-                cursor_drawn = true;
+                cursor_dibujado = true;
             }
             lines.push(Line::from(std::mem::take(&mut spans)));
-            used = 0;
-            is_cont = false;
+            columnas_usadas = 0;
+            es_continuacion = false;
             continue;
         }
 
-        let cap = if is_cont { cont_width } else { inner_width };
-        if used >= cap {
+        let capacidad_actual = if es_continuacion {
+            continuation_width
+        } else {
+            inner_width
+        };
+
+        if columnas_usadas >= capacidad_actual {
             lines.push(Line::from(std::mem::take(&mut spans)));
-            used = 0;
-            is_cont = true;
+            columnas_usadas = 0;
+            es_continuacion = true;
             spans.push(Span::styled("↪ ", theme.help));
         }
 
-        let is_cursor = byte_i == cursor_pos && show_cursor;
-        if is_cursor {
+        let es_cursor = byte_i == cursor_pos && show_cursor;
+        if es_cursor {
             spans.push(Span::styled(c.to_string(), theme.cursor));
-            cursor_drawn = true;
+            cursor_dibujado = true;
         } else {
             spans.push(Span::styled(c.to_string(), theme.input_text));
         }
-        used += 1;
+        columnas_usadas += 1;
     }
 
-    // Cursor al final del texto
-    if show_cursor && !cursor_drawn {
-        let cap = if is_cont { cont_width } else { inner_width };
-        if used >= cap {
+    // Cursor al final del texto (cuando el cursor está después del último char)
+    if show_cursor && !cursor_dibujado {
+        let capacidad_actual = if es_continuacion {
+            continuation_width
+        } else {
+            inner_width
+        };
+        if columnas_usadas >= capacidad_actual {
             lines.push(Line::from(std::mem::take(&mut spans)));
             spans.push(Span::styled("↪ ", theme.help));
         }
@@ -585,15 +687,15 @@ fn build_input_lines(
         lines.push(Line::from(spans));
     }
 
-    let count = lines.len();
-    (lines, count)
+    let total_lineas = lines.len();
+    (lines, total_lineas)
 }
 
-/// Estiliza una línea completa del output.
-/// Devuelve un `Line` con múltiples `Span` para resaltar elementos
-/// como carpetas, ejecutables, SUID o rutas de `find` dentro de un mismo renglón.
+/// Estiliza una línea completa del output de terminal.
+/// Retorna un `Line` con múltiples `Span` para resaltar elementos
+/// como carpetas, ejecutables, SUID o rutas de `find`.
 fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
-    // ── 1. Prioridades altas (toda la línea) ─────────────────────────────
+    // ── 1. Prioridades altas (toda la línea) ──────────────────────────────
     if line.starts_with("[>]") {
         return Line::from(Span::styled(line.to_string(), theme.title));
     }
@@ -606,7 +708,7 @@ fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
         return Line::from(Span::styled(line.to_string(), theme.ai_loading));
     }
 
-    // NUEVO: Colores para LinPEAS
+    // Colores para LinPEAS / WinPEAS
     if line.starts_with("[+]") {
         return Line::from(Span::styled(line.to_string(), theme.success));
     }
@@ -618,7 +720,7 @@ fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
     }
 
     let lower = line.to_lowercase();
-    let looks_like_error = lower.contains("error")
+    let parece_error = lower.contains("error")
         || lower.contains("permission denied")
         || lower.contains("no such file")
         || lower.contains("command not found")
@@ -626,7 +728,7 @@ fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
         || lower.contains("timed out")
         || lower.contains("timeout");
 
-    if looks_like_error {
+    if parece_error {
         return Line::from(Span::styled(line.to_string(), theme.error));
     }
 
@@ -634,143 +736,162 @@ fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
         return Line::from(Span::styled(line.to_string(), theme.help));
     }
 
-    // ── 2. Detección de `find` (rutas absolutas solas) ────────────────────
-    let trimmed = line.trim();
-    if !trimmed.is_empty()
-        && !trimmed.contains(' ')
-        && (trimmed.starts_with('/') || trimmed.starts_with("./"))
-    {
-        // Es una ruta (ej. salida de `find`)
-        if trimmed.starts_with("/usr/bin/")
-            || trimmed.starts_with("/usr/sbin/")
-            || trimmed.starts_with("/bin/")
-            || trimmed.starts_with("/sbin/")
-        {
-            // Probable binario SUID / privilegiado (peligroso)
-            return Line::from(Span::styled(line.to_string(), theme.error));
-        }
-        // Otras rutas (ej. /usr/lib, /opt)
-        return Line::from(Span::styled(line.to_string(), theme.success));
+    // ── 2. Rutas solas (salida de `find`) ─────────────────────────────────
+    let recortada = line.trim();
+    let es_ruta_sola = !recortada.is_empty()
+        && !recortada.contains(' ')
+        && (recortada.starts_with('/') || recortada.starts_with("./"));
+
+    if es_ruta_sola {
+        let es_binario_privilegiado = recortada.starts_with("/usr/bin/")
+            || recortada.starts_with("/usr/sbin/")
+            || recortada.starts_with("/bin/")
+            || recortada.starts_with("/sbin/");
+
+        let estilo = if es_binario_privilegiado {
+            theme.error
+        } else {
+            theme.success
+        };
+        return Line::from(Span::styled(line.to_string(), estilo));
     }
 
-    // ── 3. Detección de `ls -lah` (bloque de permisos al inicio) ──────────
-    // Tokenizamos preservando los espacios originales
-    let mut tokens = Vec::new();
-    let mut start = 0;
-    for (i, c) in line.char_indices() {
-        if c == ' ' {
-            tokens.push(&line[start..=i]);
-            start = i + 1;
-        }
-    }
-    if start < line.len() {
-        tokens.push(&line[start..]);
-    }
+    // ── 3. Salida de `ls -lah` (bloque de permisos al inicio) ─────────────
+    let tokens = tokenize_line(line);
+    let primer_token = tokens.first().map(|t| t.trim()).unwrap_or("");
 
-    let first_token = tokens.first().map(|t| t.trim()).unwrap_or("");
-
-    // Heurística para ver si es una línea de `ls -l`
-    let is_ls_lah = first_token.len() >= 10
-        && (first_token.starts_with('d') || first_token.starts_with('-') || first_token.starts_with('l'))
-        && first_token
+    let es_ls_lah = primer_token.len() >= 10
+        && (primer_token.starts_with('d')
+            || primer_token.starts_with('-')
+            || primer_token.starts_with('l'))
+        && primer_token
             .chars()
             .skip(1)
             .all(|c| c.is_ascii_alphabetic() || c == '-');
 
-    if is_ls_lah {
-        let chars: Vec<char> = first_token.chars().collect();
-        let is_dir = chars[0] == 'd';
-        let is_link = chars[0] == 'l';
-        let has_suid = matches!(chars.get(3), Some('s' | 'S'));
-        let has_sgid = matches!(chars.get(6), Some('s' | 'S'));
-        let has_x = first_token.contains('x');
-
-        // Determinamos el color que tendrá el NOMBRE del archivo
-        let mut file_style = theme.output_text;
-        if is_dir {
-            file_style = theme.title;
-        } else if is_link {
-            file_style = theme.help_key;
-        } else if has_suid || has_sgid {
-            file_style = theme.error;
-        } else if has_x {
-            file_style = theme.success;
-        }
-
-        let mut spans = Vec::new();
-        for (i, token) in tokens.iter().enumerate() {
-            let word = token.trim();
-            if word.is_empty() {
-                spans.push(Span::styled(token.to_string(), theme.output_text));
-                continue;
-            }
-
-            let style = if i == 0 {
-                // El bloque de permisos
-                if is_dir {
-                    theme.title
-                } else if has_suid || has_sgid {
-                    theme.error
-                } else if has_x {
-                    theme.success
-                } else {
-                    theme.help
-                }
-            } else if word == "." || word == ".." {
-                // Los directorios ocultos actual y padre
-                theme.title
-            } else if word == "->" {
-                // Flecha de enlace simbólico
-                theme.help
-            } else if i == tokens.len() - 1 && !is_link {
-                // El nombre del archivo (último token) en un archivo normal
-                file_style
-            } else if is_link && i == tokens.len() - 1 {
-                // El destino del enlace simbólico
-                theme.help_key
-            } else {
-                // Otros tokens (dueño, tamaño, fecha) o marcadores ls -F
-                if word.ends_with('/') {
-                    theme.title
-                } else if word.ends_with('*') {
-                    theme.success
-                } else if word.ends_with('@') {
-                    theme.help_key
-                } else {
-                    theme.output_text
-                }
-            };
-            spans.push(Span::styled(token.to_string(), style));
-        }
-        return Line::from(spans);
+    if es_ls_lah {
+        return style_ls_line(line, &tokens, primer_token, theme);
     }
 
-    // ── 4. Fallback general (para `ls` sin -l, `whoami`, etc.) ─────────────
+    // ── 4. Fallback general (ls sin -l, whoami, etc.) ─────────────────────
+    style_generic_line(&tokens, theme)
+}
+
+/// Tokeniza una línea preservando los espacios originales como parte del token.
+fn tokenize_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut inicio = 0;
+
+    for (i, c) in line.char_indices() {
+        if c == ' ' {
+            tokens.push(line[inicio..=i].to_string());
+            inicio = i + 1;
+        }
+    }
+    if inicio < line.len() {
+        tokens.push(line[inicio..].to_string());
+    }
+    tokens
+}
+
+fn style_ls_line(
+    _line: &str,
+    tokens: &[String],
+    primer_token: &str,
+    theme: &Theme,
+) -> Line<'static> {
+    let chars: Vec<char> = primer_token.chars().collect();
+    let es_dir = chars[0] == 'd';
+    let es_link = chars[0] == 'l';
+    let tiene_suid = matches!(chars.get(3), Some('s' | 'S'));
+    let tiene_sgid = matches!(chars.get(6), Some('s' | 'S'));
+    let tiene_x = primer_token.contains('x');
+
+    // Estilo del nombre del archivo (último token en archivos normales)
+    let estilo_nombre = if es_dir {
+        theme.title
+    } else if es_link {
+        theme.help_key
+    } else if tiene_suid || tiene_sgid {
+        theme.error
+    } else if tiene_x {
+        theme.success
+    } else {
+        theme.output_text
+    };
+
+    let total = tokens.len();
     let mut spans = Vec::new();
-    for token in tokens {
-        let word = token.trim();
-        if word.is_empty() {
-            spans.push(Span::styled(token.to_string(), theme.output_text));
+
+    for (i, token) in tokens.iter().enumerate() {
+        let palabra = token.trim();
+
+        if palabra.is_empty() {
+            spans.push(Span::styled(token.clone(), theme.output_text));
             continue;
         }
 
-        let style = if word == "." || word == ".." {
+        let estilo = if i == 0 {
+            // Bloque de permisos
+            if es_dir {
+                theme.title
+            } else if tiene_suid || tiene_sgid {
+                theme.error
+            } else if tiene_x {
+                theme.success
+            } else {
+                theme.help
+            }
+        } else if palabra == "." || palabra == ".." {
             theme.title
-        } else if word.ends_with('/') {
+        } else if palabra == "->" {
+            theme.help
+        } else if i == total - 1 && !es_link {
+            // Nombre del archivo en un archivo normal
+            estilo_nombre
+        } else if es_link && i == total - 1 {
+            // Destino del enlace simbólico
+            theme.help_key
+        } else if palabra.ends_with('/') {
             theme.title
-        } else if word.ends_with('*') {
+        } else if palabra.ends_with('*') {
             theme.success
-        } else if word.ends_with('@') {
+        } else if palabra.ends_with('@') {
             theme.help_key
         } else {
+            // Dueño, tamaño, fecha, etc.
             theme.output_text
         };
-        spans.push(Span::styled(token.to_string(), style));
+
+        spans.push(Span::styled(token.clone(), estilo));
     }
 
-    if spans.is_empty() {
+    Line::from(spans)
+}
+
+fn style_generic_line(tokens: &[String], theme: &Theme) -> Line<'static> {
+    if tokens.is_empty() {
         return Line::default();
     }
+
+    let spans: Vec<Span> = tokens
+        .iter()
+        .map(|token| {
+            let palabra = token.trim();
+            let estilo = if palabra.is_empty() {
+                theme.output_text
+            } else if palabra == "." || palabra == ".." || palabra.ends_with('/') {
+                theme.title
+            } else if palabra.ends_with('*') {
+                theme.success
+            } else if palabra.ends_with('@') {
+                theme.help_key
+            } else {
+                theme.output_text
+            };
+            Span::styled(token.clone(), estilo)
+        })
+        .collect();
 
     Line::from(spans)
 }

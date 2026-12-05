@@ -1,3 +1,5 @@
+// src/markdown.rs
+
 use crate::theme::Theme;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
@@ -31,6 +33,8 @@ pub fn render_markdown_with_ranges(
     renderer.finish()
 }
 
+// ─── Tipos internos ───────────────────────────────────────────────────────────
+
 struct ListFrame {
     ordered: bool,
     next: u64,
@@ -58,10 +62,9 @@ struct Renderer<'a> {
     skip_depth: u32,
     link_url: Vec<String>,
     selected: Option<usize>,
-    code_block_index: usize,            // contador de bloques encontrados
-    current_block_start: Option<usize>, // línea lógica de inicio
+    code_block_index: usize,
+    current_block_start: Option<usize>,
     ranges: Vec<CodeBlockRange>,
-    // Cuando estamos dentro de un bloque seleccionado, forzamos el estilo
     force_selected_style: bool,
 }
 
@@ -236,7 +239,9 @@ impl<'a> Renderer<'a> {
     fn start_heading(&mut self, level: HeadingLevel) {
         self.flush_line();
         self.heading_style = Some(self.theme.title);
-        let spaces = match level {
+
+        // Indentamos según nivel: H1 sin indentación, H2 += 2, H3 += 4, etc.
+        let espacios = match level {
             HeadingLevel::H1 => 0,
             HeadingLevel::H2 => 2,
             HeadingLevel::H3 => 4,
@@ -244,13 +249,9 @@ impl<'a> Renderer<'a> {
             HeadingLevel::H5 => 8,
             HeadingLevel::H6 => 10,
         };
-        if spaces > 0 {
-            let mut indent = String::new();
-            let mut i = 0;
-            while i < spaces {
-                indent.push(' ');
-                i += 1;
-            }
+
+        if espacios > 0 {
+            let indent = " ".repeat(espacios);
             self.spans.push(Span::styled(indent, self.theme.title));
         }
     }
@@ -280,17 +281,18 @@ impl<'a> Renderer<'a> {
     }
 
     fn start_code(&mut self, kind: CodeBlockKind<'_>) {
-        let mut lang = String::new();
-        if let CodeBlockKind::Fenced(raw) = kind {
-            for ch in raw.chars() {
-                if ch.is_whitespace() {
-                    break;
-                }
-                lang.push(ch);
-            }
-        }
+        // Extraemos el nombre del lenguaje del bloque de código (si tiene)
+        let lang = if let CodeBlockKind::Fenced(raw) = kind {
+            raw.chars()
+                .take_while(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        } else {
+            String::new()
+        };
+
         self.current_block_start = Some(self.lines.len());
         self.force_selected_style = self.selected == Some(self.code_block_index);
+
         if self.in_cell {
             self.in_code = true;
             if !lang.is_empty() {
@@ -299,21 +301,25 @@ impl<'a> Renderer<'a> {
             }
             return;
         }
+
         self.emit_marker(None);
         self.flush_line();
         self.in_code = true;
-        let mut open = String::from("  ┌");
-        if !lang.is_empty() {
-            open.push(' ');
-            open.push_str(&lang);
-        }
-        let open_style = if self.force_selected_style {
+
+        let encabezado = if lang.is_empty() {
+            "  ┌".to_string()
+        } else {
+            format!("  ┌ {lang}")
+        };
+
+        let estilo_encabezado = if self.force_selected_style {
             self.theme.code_selected
         } else {
             self.theme.help
         };
+
         self.lines
-            .push(Line::from(Span::styled(open, open_style)));
+            .push(Line::from(Span::styled(encabezado, estilo_encabezado)));
     }
 
     fn end_code(&mut self) {
@@ -321,16 +327,20 @@ impl<'a> Renderer<'a> {
             self.in_code = false;
             return;
         }
+
         if !self.spans.is_empty() {
             self.flush_line();
         }
-        let close_style = if self.force_selected_style {
+
+        let estilo_cierre = if self.force_selected_style {
             self.theme.code_selected
         } else {
             self.theme.help
         };
+
         self.lines
-            .push(Line::from(Span::styled("  └", close_style)));
+            .push(Line::from(Span::styled("  └", estilo_cierre)));
+
         if let Some(start) = self.current_block_start.take() {
             let end = self.lines.len(); // ya incluye la línea "  └"
             self.ranges.push(CodeBlockRange {
@@ -340,8 +350,10 @@ impl<'a> Renderer<'a> {
             });
             self.code_block_index += 1;
         }
+
         self.force_selected_style = false;
         self.in_code = false;
+
         if self.lists.is_empty() {
             self.push_blank();
         }
@@ -367,11 +379,14 @@ impl<'a> Renderer<'a> {
             self.cell_buf.push(')');
             return;
         }
-        let same = match self.spans.last() {
-            Some(span) => span.content.as_ref() == url,
-            None => false,
-        };
-        if !same {
+        // Solo mostramos la URL si el texto del enlace ya no es la URL misma
+        let texto_es_la_url = self
+            .spans
+            .last()
+            .map(|s| s.content.as_ref() == url)
+            .unwrap_or(false);
+
+        if !texto_es_la_url {
             self.spans
                 .push(Span::styled(format!(" ({url})"), self.theme.help));
         }
@@ -430,10 +445,10 @@ impl<'a> Renderer<'a> {
             return;
         }
         self.flush_line();
-        let mut line = self.continuation_prefix();
-        line.push_str("────────");
+        let mut linea = self.continuation_prefix();
+        linea.push_str("────────");
         self.lines
-            .push(Line::from(Span::styled(line, self.theme.help)));
+            .push(Line::from(Span::styled(linea, self.theme.help)));
     }
 
     fn write_text(&mut self, text: &str) {
@@ -461,27 +476,25 @@ impl<'a> Renderer<'a> {
         if self.skipping() {
             return;
         }
-        let mut flat = String::new();
-        for ch in code.chars() {
-            if ch == '\n' || ch == '\r' {
-                flat.push(' ');
-            } else {
-                flat.push(ch);
-            }
-        }
+        // Aplanamos saltos de línea dentro de código inline
+        let plano: String = code
+            .chars()
+            .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+            .collect();
+
         if self.in_cell {
             self.cell_buf.push('`');
-            self.cell_buf.push_str(&flat);
+            self.cell_buf.push_str(&plano);
             self.cell_buf.push('`');
             return;
         }
         if self.in_code {
-            self.write_code_chunk(&flat);
+            self.write_code_chunk(&plano);
             return;
         }
         self.ensure_prefix();
         self.spans
-            .push(Span::styled(format!("`{flat}`"), self.theme.help_key));
+            .push(Span::styled(format!("`{plano}`"), self.theme.help_key));
     }
 
     fn write_html(&mut self, html: &str) {
@@ -504,32 +517,38 @@ impl<'a> Renderer<'a> {
     }
 
     fn write_code_chunk(&mut self, text: &str) {
-        let border_style = if self.force_selected_style {
+        let estilo_borde = if self.force_selected_style {
             self.theme.code_selected
         } else {
             self.theme.help
         };
+
         let bytes = text.as_bytes();
-        let mut start = 0;
+        let mut inicio = 0;
         let mut i = 0;
+
         while i < bytes.len() {
-            let is_cr = bytes[i] == b'\r';
-            let is_lf = bytes[i] == b'\n';
-            if is_cr || is_lf {
-                self.write_code_piece(&text[start..i]);
+            let es_cr = bytes[i] == b'\r';
+            let es_lf = bytes[i] == b'\n';
+
+            if es_cr || es_lf {
+                self.write_code_piece(&text[inicio..i]);
+                // Nos aseguramos de que la línea tenga el prefijo "│"
                 if self.spans.is_empty() {
-                    self.spans.push(Span::styled("  │ ", border_style));
+                    self.spans.push(Span::styled("  │ ", estilo_borde));
                 }
                 self.flush_line();
-                if is_cr && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                // Saltamos el LF que sigue a un CR (CRLF)
+                if es_cr && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
                     i += 1;
                 }
-                start = i + 1;
+                inicio = i + 1;
             }
             i += 1;
         }
-        if start < text.len() {
-            self.write_code_piece(&text[start..]);
+
+        if inicio < text.len() {
+            self.write_code_piece(&text[inicio..]);
         }
     }
 
@@ -538,6 +557,7 @@ impl<'a> Renderer<'a> {
             return;
         }
         let style = self.style();
+        // Añadimos el prefijo "│" si es la primera pieza de la línea
         if self.spans.is_empty() {
             self.spans.push(Span::styled("  │ ", style));
         }
@@ -568,46 +588,44 @@ impl<'a> Renderer<'a> {
     fn end_table(&mut self) {
         self.commit_row();
         let table = match self.table.take() {
-            Some(table) => table,
+            Some(t) => t,
             None => return,
         };
 
-        let mut widths: Vec<usize> = Vec::new();
-        let mut r = 0;
-        while r < table.rows.len() {
-            let mut c = 0;
-            while c < table.rows[r].len() {
-                let width = table.rows[r][c].chars().count();
-                if c >= widths.len() {
-                    widths.push(width);
-                } else if width > widths[c] {
-                    widths[c] = width;
+        // Calculamos el ancho máximo de cada columna
+        let mut anchos: Vec<usize> = Vec::new();
+        for fila in &table.rows {
+            for (col_idx, celda) in fila.iter().enumerate() {
+                let ancho_celda = celda.chars().count();
+                if col_idx >= anchos.len() {
+                    anchos.push(ancho_celda);
+                } else if ancho_celda > anchos[col_idx] {
+                    anchos[col_idx] = ancho_celda;
                 }
-                c += 1;
             }
-            r += 1;
         }
 
-        r = 0;
-        while r < table.rows.len() {
-            let header = r < table.header_rows;
-            let style = if header {
+        for (num_fila, fila) in table.rows.iter().enumerate() {
+            let es_encabezado = num_fila < table.header_rows;
+            let estilo = if es_encabezado {
                 self.theme.title
             } else {
                 self.theme.ai_text
             };
+
             self.lines.push(Line::from(Span::styled(
-                join_cells(&table.rows[r], &widths, " │ "),
-                style,
+                join_cells(fila, &anchos, " │ "),
+                estilo,
             )));
-            if header {
+
+            if es_encabezado {
                 self.lines.push(Line::from(Span::styled(
-                    table_separator(&widths),
+                    table_separator(&anchos),
                     self.theme.help,
                 )));
             }
-            r += 1;
         }
+
         self.push_blank();
     }
 
@@ -617,48 +635,43 @@ impl<'a> Renderer<'a> {
         }
         self.pending_marker = false;
 
-        let quote = self.quote_prefix();
-        if !quote.is_empty() {
-            self.spans.push(Span::styled(quote, self.theme.help));
+        let prefijo_cita = self.quote_prefix();
+        if !prefijo_cita.is_empty() {
+            self.spans
+                .push(Span::styled(prefijo_cita, self.theme.help));
         }
 
-        let mut indent = String::new();
-        let depth = self.lists.len();
-        let mut i = 1;
-        while i < depth {
-            indent.push_str("  ");
-            i += 1;
-        }
+        // Indentamos según la profundidad de la lista
+        let profundidad = self.lists.len();
+        let indent = "  ".repeat(profundidad.saturating_sub(1));
 
-        let ordered_n = match self.lists.last_mut() {
-            Some(list) if list.ordered => {
-                let n = list.next;
-                list.next += 1;
+        // Calculamos el marcador (numerado u ordenado)
+        let numero_ordered = match self.lists.last_mut() {
+            Some(lista) if lista.ordered => {
+                let n = lista.next;
+                lista.next += 1;
                 Some(n)
             }
             _ => None,
         };
 
-        let mut marker = indent;
-        if let Some(n) = ordered_n {
-            marker.push_str(&format!("{n}. "));
+        let mut marcador = indent;
+        if let Some(n) = numero_ordered {
+            marcador.push_str(&format!("{n}. "));
         }
         if let Some(checked) = task {
-            if checked {
-                marker.push_str("[x] ");
-            } else {
-                marker.push_str("[ ] ");
-            }
-        } else if ordered_n.is_none() {
-            marker.push_str("• ");
+            marcador.push_str(if checked { "[x] " } else { "[ ] " });
+        } else if numero_ordered.is_none() {
+            marcador.push_str("• ");
         }
 
-        let style = if task == Some(true) {
+        let estilo = if task == Some(true) {
             self.theme.success
         } else {
             self.theme.ai_text
         };
-        self.spans.push(Span::styled(marker, style));
+
+        self.spans.push(Span::styled(marcador, estilo));
     }
 
     fn ensure_prefix(&mut self) {
@@ -668,52 +681,42 @@ impl<'a> Renderer<'a> {
         if !self.spans.is_empty() {
             return;
         }
-        let prefix = self.continuation_prefix();
-        if prefix.is_empty() {
+        let prefijo = self.continuation_prefix();
+        if prefijo.is_empty() {
             return;
         }
-        let style = if self.quote_depth > 0 {
+        let estilo = if self.quote_depth > 0 {
             self.theme.help
         } else {
             self.theme.ai_text
         };
-        self.spans.push(Span::styled(prefix, style));
+        self.spans.push(Span::styled(prefijo, estilo));
     }
 
     fn quote_prefix(&self) -> String {
-        let mut prefix = String::new();
-        let mut i = 0;
-        while i < self.quote_depth {
-            prefix.push_str("│ ");
-            i += 1;
-        }
-        prefix
+        "│ ".repeat(self.quote_depth)
     }
 
     fn continuation_prefix(&self) -> String {
-        let mut prefix = self.quote_prefix();
-        let mut i = 0;
-        while i < self.lists.len() {
-            prefix.push_str("  ");
-            i += 1;
-        }
-        prefix
+        let mut prefijo = self.quote_prefix();
+        prefijo.push_str(&"  ".repeat(self.lists.len()));
+        prefijo
     }
 
     fn push_modifier(&mut self, modifier: Modifier) {
-        let style = self.style().add_modifier(modifier);
-        self.style_stack.push(style);
+        let estilo = self.style().add_modifier(modifier);
+        self.style_stack.push(estilo);
     }
 
     fn style(&self) -> Style {
         if self.force_selected_style {
             return self.theme.code_selected;
         }
-        if let Some(style) = self.style_stack.last() {
-            return *style;
+        if let Some(estilo) = self.style_stack.last() {
+            return *estilo;
         }
-        if let Some(style) = self.heading_style {
-            return style;
+        if let Some(estilo) = self.heading_style {
+            return estilo;
         }
         self.theme.ai_text
     }
@@ -726,8 +729,8 @@ impl<'a> Renderer<'a> {
         if self.spans.is_empty() {
             return;
         }
-        let line = Line::from(std::mem::take(&mut self.spans));
-        self.lines.push(line);
+        let linea = Line::from(std::mem::take(&mut self.spans));
+        self.lines.push(linea);
     }
 
     fn push_blank(&mut self) {
@@ -735,8 +738,9 @@ impl<'a> Renderer<'a> {
         if self.lines.is_empty() {
             return;
         }
-        if let Some(last) = self.lines.last() {
-            if last.spans.is_empty() {
+        // No duplicamos líneas en blanco
+        if let Some(ultima) = self.lines.last() {
+            if ultima.spans.is_empty() {
                 return;
             }
         }
@@ -749,55 +753,58 @@ impl<'a> Renderer<'a> {
         }
         self.flush_line();
 
-        while self.lines.first().is_some_and(|line| line.spans.is_empty()) {
+        // Quitamos líneas en blanco al inicio y al final
+        while self.lines.first().is_some_and(|l| l.spans.is_empty()) {
             self.lines.remove(0);
         }
-        while self.lines.last().is_some_and(|line| line.spans.is_empty()) {
+        while self.lines.last().is_some_and(|l| l.spans.is_empty()) {
             self.lines.pop();
         }
+
         let text = if self.lines.is_empty() {
             Text::default()
         } else {
             Text::from(self.lines)
         };
+
         (text, self.ranges)
     }
 }
 
+// ─── Helpers de tabla ─────────────────────────────────────────────────────────
+
 fn join_cells(cells: &[String], widths: &[usize], sep: &str) -> String {
-    let mut line = String::from(" ");
-    let mut c = 0;
-    while c < cells.len() {
-        if c > 0 {
-            line.push_str(sep);
+    let mut linea = String::from(" ");
+
+    for (i, celda) in cells.iter().enumerate() {
+        if i > 0 {
+            linea.push_str(sep);
         }
-        line.push_str(&cells[c]);
-        let width = if c < widths.len() { widths[c] } else { 0 };
-        let len = cells[c].chars().count();
-        let mut pad = len;
-        while pad < width {
-            line.push(' ');
-            pad += 1;
+        linea.push_str(celda);
+
+        // Rellenamos con espacios para alinear las columnas
+        let ancho_col = if i < widths.len() { widths[i] } else { 0 };
+        let len_celda = celda.chars().count();
+        for _ in len_celda..ancho_col {
+            linea.push(' ');
         }
-        c += 1;
     }
-    line
+
+    linea
 }
 
 fn table_separator(widths: &[usize]) -> String {
-    let mut line = String::from(" ");
-    let mut c = 0;
-    while c < widths.len() {
-        if c > 0 {
-            line.push_str("─┼─");
+    let mut linea = String::from(" ");
+
+    for (i, &ancho) in widths.iter().enumerate() {
+        if i > 0 {
+            linea.push_str("─┼─");
         }
-        let mut n = 0;
-        let width = widths[c].max(1);
-        while n < width {
-            line.push('─');
-            n += 1;
+        let ancho_efectivo = ancho.max(1);
+        for _ in 0..ancho_efectivo {
+            linea.push('─');
         }
-        c += 1;
     }
-    line
+
+    linea
 }
