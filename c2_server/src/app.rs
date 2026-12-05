@@ -174,6 +174,7 @@ impl App {
             ai_code_blocks: Vec::new(),
             ai_code_selection: usize::MAX,
             ai_clipboard_feedback: None,
+            ai_context: String::new(),  // sin contexto previo al conectar
         };
         self.agentes.push(nuevo_agente);
     }
@@ -192,10 +193,22 @@ impl App {
     pub fn apply_ai_response(&mut self, id: ConnId, text: String) {
         match self.agentes.iter_mut().find(|a| a.id == id) {
             Some(agente) => {
-                agente.ai_code_blocks = Agente::extract_code_blocks(&text);
+                // Guardamos el contexto acumulado que la IA devolvió en esta respuesta.
+                // En la próxima consulta se reinyecta para que la IA arranque con
+                // todo lo que ya encontró.
+                if let Some(ctx) = extract_section(&text, "<<<CONTEXT_UPDATE>>>", "<<<END_CONTEXT>>>") {
+                    agente.ai_context = truncate_to_bytes(ctx, 8_000);
+                }
+
+                // Mostramos al usuario solo la sección VECTORS.
+                // Si el modelo no respetó el formato (edge case), mostramos todo.
+                let display = extract_section(&text, "<<<VECTORS>>>", "<<<END_VECTORS>>>")
+                    .unwrap_or_else(|| text.clone());
+
+                agente.ai_code_blocks = Agente::extract_code_blocks(&display);
                 agente.ai_code_selection = usize::MAX;
                 agente.ai_clipboard_feedback = None;
-                agente.ai_response = text;
+                agente.ai_response = display;
                 agente.ai_loading = false;
             }
             None => {
@@ -212,6 +225,8 @@ impl App {
                 agente.ai_clipboard_feedback = None;
                 agente.ai_response = format!("[Error IA] {err}");
                 agente.ai_loading = false;
+                // Nota: NO borramos ai_context en caso de error para no perder
+                // el contexto acumulado en análisis anteriores.
             }
             None => {
                 eprintln!("[IA] Error tardío ignorado: {id} ya no está conectado ({err})");
@@ -265,4 +280,33 @@ impl App {
         self.theme_index = (self.theme_index + 1) % themes.len();
         self.theme = themes[self.theme_index].clone();
     }
+}
+
+// ─── Helpers privados ─────────────────────────────────────────────────────────
+
+/// Extrae el texto entre `start_tag` y `end_tag` (excluyendo los delimitadores).
+/// Devuelve `None` si no encuentra alguno de los tags o si el contenido está vacío.
+fn extract_section(text: &str, start_tag: &str, end_tag: &str) -> Option<String> {
+    let start = text.find(start_tag)? + start_tag.len();
+    let end = text[start..].find(end_tag)? + start;
+    let content = text[start..end].trim().to_string();
+    if content.is_empty() {
+        None
+    } else {
+        Some(content)
+    }
+}
+
+/// Trunca `s` a `max_bytes` sin cortar un codepoint UTF-8.
+/// Garantía: el resultado siempre es UTF-8 válido.
+fn truncate_to_bytes(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    // Retrocedemos desde max_bytes hasta encontrar un límite de char válido.
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
 }

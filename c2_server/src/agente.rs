@@ -24,9 +24,12 @@ pub struct Agente {
     pub ai_code_selection: usize,
     /// Mensaje breve de feedback de copia (se muestra en el panel IA).
     pub ai_clipboard_feedback: Option<String>,
+    /// Resumen acumulado generado por la IA tras cada análisis.
+    /// Se reinyecta como contexto en la siguiente petición.
+    pub ai_context: String,
 }
 
-/// Índice “ninguno seleccionado (codigo de ia)”.
+/// Índice "ninguno seleccionado (codigo de ia)".
 pub const NO_CODE_SELECTION: usize = usize::MAX;
 
 impl Agente {
@@ -452,7 +455,7 @@ impl Agente {
         let lossy = String::from_utf8_lossy(data);
 
         // Los códigos ANSI son UTF-8 válidos, así que no cuentan como error.
-        // Si hay caracteres de reemplazo (�), significa que los bytes no son texto.
+        // Si hay caracteres de reemplazo (â€¦), significa que los bytes no son texto.
         let replacement_chars = lossy.chars().filter(|&c| c == '\u{FFFD}').count();
 
         if replacement_chars > 0 {

@@ -22,6 +22,9 @@ pub enum EventOutcome {
         ip: String,
         nombre: String,
         terminal_output: String,
+        /// Contexto acumulado de análisis anteriores sobre este agente.
+        /// Vacío en la primera consulta.
+        ai_context: String,
     },
 }
 
@@ -264,16 +267,18 @@ async fn handle_action(app: &mut App, action: Action) -> EventOutcome {
 
         Action::Analyze => {
             // Recolectamos los datos necesarios antes de mutar app.
+            // Incluimos ai_context para que la IA arranque con todo lo que ya sabe.
             let analysis_data = app.current_agent().map(|agente| {
                 (
                     agente.id,
                     agente.ip.clone(),
                     agente.nombre.clone(),
                     agente.terminal_output.clone(),
+                    agente.ai_context.clone(),
                 )
             });
 
-            if let Some((id, ip, nombre, terminal_output)) = analysis_data {
+            if let Some((id, ip, nombre, terminal_output, ai_context)) = analysis_data {
                 if let Some(agente) = app.current_agent_mut() {
                     agente.ai_loading = true;
                     agente.ai_response = String::from("Analizando...");
@@ -284,6 +289,7 @@ async fn handle_action(app: &mut App, action: Action) -> EventOutcome {
                     ip,
                     nombre,
                     terminal_output,
+                    ai_context,
                 };
             }
         }

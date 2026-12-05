@@ -129,7 +129,7 @@ async fn main() -> color_eyre::Result<()> {
 
                 match outcome {
                     EventOutcome::Quit => app.quit(),
-                    EventOutcome::RequestAiAnalysis { id, ip, nombre, terminal_output } => {
+                    EventOutcome::RequestAiAnalysis { id, ip, nombre, terminal_output, ai_context } => {
                         if let Some(ai_agent) = &ai {
                             ai_agent.request_analysis(
                                 tx_ai.clone(),
@@ -137,6 +137,7 @@ async fn main() -> color_eyre::Result<()> {
                                 ip,
                                 nombre,
                                 &terminal_output,
+                                &ai_context,
                             );
                         }
                     }
