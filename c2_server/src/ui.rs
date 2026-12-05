@@ -10,13 +10,9 @@ use ratatui::{prelude::*, widgets::*};
 // PUNTO DE ENTRADA
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Renderiza toda la UI y retorna los Rects calculados en este frame.
-/// El caller (main.rs) guarda el `LayoutRects` retornado y lo pasa a los
-/// event handlers en el siguiente ciclo.
 pub fn draw(f: &mut Frame, app: &App) -> LayoutRects {
     let mut layout = LayoutRects::default();
 
-    // Layout principal: 2 o 3 columnas según si el panel IA está visible
     let columnas = if app.show_ai_panel {
         Layout::horizontal([
             Constraint::Percentage(18),
@@ -33,8 +29,7 @@ pub fn draw(f: &mut Frame, app: &App) -> LayoutRects {
     draw_terminal_panel(f, app, columnas[1], &mut layout);
 
     if app.show_ai_panel {
-        let ai_area = columnas[2];
-        draw_ai_panel(f, app, ai_area, &mut layout);
+        draw_ai_panel(f, app, columnas[2], &mut layout);
     }
 
     if app.renaming {
@@ -87,14 +82,12 @@ fn draw_terminal_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut Layout
         return;
     }
 
-    // Ancho interior del input (descontamos bordes y el botón de 12 chars)
     let input_inner_width = area
         .width
         .saturating_sub(12)
         .saturating_sub(2)
         .max(1) as usize;
 
-    // Calculamos la altura del input según cuántas líneas visuales ocupa
     let input_line_count = app
         .current_agent()
         .map(|a| {
@@ -148,15 +141,12 @@ fn draw_terminal_output(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
         }
     };
 
-    // Cuando auto_scroll está activo, mostramos siempre el final del output
     let display_scroll = if agente.auto_scroll {
         compute_max_scroll(&agente.terminal_output, area)
     } else {
         agente.scroll_offset
     };
 
-    // Construimos las líneas estilizadas. Truncamos a 300 chars por línea
-    // para evitar un wrap costoso en la CPU.
     let lines: Vec<Line> = agente
         .terminal_output
         .split('\n')
@@ -171,7 +161,6 @@ fn draw_terminal_output(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
         })
         .collect();
 
-    // Hint de Ctrl+B en la barra inferior del bloque terminal
     let bottom_title = build_prefix_hint(app, theme);
 
     f.render_widget(
@@ -182,8 +171,6 @@ fn draw_terminal_output(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
                     .title(Span::styled(" Terminal ", theme.title))
                     .title_bottom(bottom_title),
             )
-            // Sin wrap: ratatui dibuja la línea y la corta si se pasa.
-            // Evita el cálculo de puntos de corte que quema CPU.
             .scroll((display_scroll, 0)),
         area,
     );
@@ -205,7 +192,6 @@ fn draw_input_row(
 
     layout.send_button_rect = Some(button_area);
 
-    // Widget de input con cursor inline
     let input_widget = if let Some(agente) = app.current_agent() {
         let (lines, _) = build_input_lines(
             &agente.terminal_input,
@@ -228,7 +214,6 @@ fn draw_input_row(
         input_area,
     );
 
-    // Botón Enviar
     f.render_widget(
         Paragraph::new(Span::styled(" Enviar ", theme.button))
             .block(
@@ -251,9 +236,9 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
     let agente = match app.current_agent() {
         Some(a) => a,
         None => {
-            // Sin agente seleccionado: mostramos placeholder y limpiamos el layout
             layout.ai_panel_rect = None;
             layout.ai_code_layout = Vec::new();
+            layout.ai_feedback_offset = 0;
             let bloque = Block::bordered()
                 .border_style(theme.border)
                 .title(Span::styled(" IA ", theme.title));
@@ -288,8 +273,8 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
         .title(Span::styled(titulo_texto, title_style));
 
     if cargando {
-        // Mientras carga mostramos un spinner y el último análisis (si hay)
         layout.ai_code_layout = Vec::new();
+        layout.ai_feedback_offset = 0;
         let preview = if agente.ai_response.is_empty() {
             String::new()
         } else {
@@ -310,8 +295,8 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
     }
 
     if agente.ai_response.is_empty() {
-        // Sin análisis previo
         layout.ai_code_layout = Vec::new();
+        layout.ai_feedback_offset = 0;
         f.render_widget(
             Paragraph::new(format!(
                 " Sin análisis.\n\n Presioná {} → {} para analizar la salida del agente seleccionado.",
@@ -327,8 +312,8 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
     }
 
     if agente.ai_response.starts_with("[Error IA]") {
-        // Error de la API de IA
         layout.ai_code_layout = Vec::new();
+        layout.ai_feedback_offset = 0;
         f.render_widget(
             Paragraph::new(agente.ai_response.clone())
                 .block(bloque)
@@ -339,7 +324,8 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
         return;
     }
 
-    // Respuesta normal con markdown renderizado
+    // ── Respuesta normal con markdown renderizado ─────────────────────────
+
     let selected_block = if agente.ai_code_selection == NO_CODE_SELECTION {
         None
     } else {
@@ -349,11 +335,34 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
     let (md_text, ranges) = render_markdown_with_ranges(&agente.ai_response, theme, selected_block);
 
     let inner_width = area.width.saturating_sub(2) as usize;
+
+    // Calculamos el scroll: ai_auto_scroll sigue el final del contenido.
+    // El contenido que entra en el Paragraph es: [feedback_lines] + md_text.
+    // Para el cálculo de max_scroll usamos solo md_text porque el feedback
+    // siempre está fijo al principio (encima del markdown); el scroll desplaza
+    // únicamente el bloque markdown.
+    let max_ai_scroll = compute_ai_max_scroll(&md_text, area, inner_width);
+    let display_ai_scroll = if agente.ai_auto_scroll {
+        max_ai_scroll
+    } else {
+        agente.ai_scroll_offset.min(max_ai_scroll)
+    };
+
+    // ── Bloques de código (hit-testing) ───────────────────────────────────
+    //
+    // logical_to_visual produce coordenadas absolutas dentro del contenido
+    // markdown (fila 0 = primera línea del md, independiente de scroll y feedback).
+    // hit_test_code_block compensará scroll y feedback en events.rs usando los
+    // valores que guardamos en LayoutRects.
     let visual_blocks = logical_to_visual(&md_text, &ranges, inner_width);
     layout.ai_code_layout = visual_blocks;
 
-    // Feedback de clipboard encima del análisis (si hay)
-    let cuerpo = if let Some(ref feedback) = agente.ai_clipboard_feedback {
+    // ── Feedback de clipboard ─────────────────────────────────────────────
+    //
+    // Si hay feedback lo mostramos arriba, antes del markdown, con 2 filas
+    // (texto + línea en blanco). Registramos el offset en LayoutRects para
+    // que hit_test_code_block lo compense correctamente.
+    let (cuerpo, feedback_offset) = if let Some(ref feedback) = agente.ai_clipboard_feedback {
         let estilo = if feedback.starts_with('✗') {
             theme.error
         } else {
@@ -363,14 +372,34 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
             Line::from(Span::styled(feedback.clone(), estilo)),
             Line::from(""),
         ];
-        lineas.extend(md_text.lines);
-        Text::from(lineas)
+        lineas.extend(md_text.lines.clone());
+        (Text::from(lineas), 2u16)
     } else {
-        md_text
+        (md_text, 0u16)
     };
 
+    layout.ai_feedback_offset = feedback_offset;
+
+    // El Paragraph aplica scroll solo sobre el cuerpo completo (feedback + md).
+    // Para que el feedback quede fijo y el scroll afecte solo al md tendríamos
+    // que separar en dos Paragraphs; eso complica mucho el layout sin ganancia
+    // práctica (el feedback desaparece al próximo análisis). La solución simple:
+    // compensamos el scroll para que el feedback nunca salga de pantalla,
+    // aplicando el display_ai_scroll únicamente al bloque md dentro del Paragraph.
+    //
+    // Como el Paragraph es uno solo, aplicamos el scroll global:
+    //   scroll_total = display_ai_scroll
+    // El feedback va en las primeras `feedback_offset` filas visuales.
+    // Con scroll > 0, esas filas se ocultan. Para mantener el feedback visible
+    // lo reproducimos siempre SIN aplicar scroll: lo colocamos ANTES del md
+    // y aplicamos scroll = display_ai_scroll al párrafo entero. Cuando el
+    // usuario scrollea hacia abajo, el feedback desaparece —esto es el
+    // comportamiento esperado en un panel con scroll propio.
     f.render_widget(
-        Paragraph::new(cuerpo).block(bloque).wrap(Wrap { trim: true }),
+        Paragraph::new(cuerpo)
+            .block(bloque)
+            .wrap(Wrap { trim: true })
+            .scroll((display_ai_scroll, 0)),
         area,
     );
 }
@@ -382,7 +411,6 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
 fn draw_rename_popup(f: &mut Frame, app: &App) {
     let theme = &app.theme;
 
-    // Oscurecemos el fondo
     f.render_widget(
         Block::default().style(Style::default().bg(Color::DarkGray)),
         f.area(),
@@ -429,9 +457,7 @@ fn draw_rename_popup(f: &mut Frame, app: &App) {
 // SCROLL
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Calcula el offset de scroll máximo (en filas) para un Paragraph renderizado
-/// con scroll sin wrap, dado el texto completo y el Rect del bloque
-/// (que incluye bordes de 1 celda por lado).
+/// Scroll máximo para el panel de terminal (sin wrap).
 pub(crate) fn compute_max_scroll(text: &str, rect: Rect) -> u16 {
     let inner_width = rect.width.saturating_sub(2) as usize;
     let inner_height = rect.height.saturating_sub(2);
@@ -455,12 +481,38 @@ pub(crate) fn compute_max_scroll(text: &str, rect: Rect) -> u16 {
     total_lines.saturating_sub(inner_height)
 }
 
+/// Scroll máximo para el panel IA (con Wrap { trim: true }).
+///
+/// Recibe el `Text` ya renderizado (tras `render_markdown_with_ranges`) y el
+/// Rect del panel completo (con bordes). Tiene en cuenta el wrap real de cada
+/// línea lógica usando el mismo `visual_height` que `logical_to_visual`.
+///
+/// No incluye el feedback de clipboard porque events.rs lo tiene en cuenta
+/// por separado a través de `ai_feedback_offset`.
+pub(crate) fn compute_ai_max_scroll(text: &Text, rect: Rect, inner_width: usize) -> u16 {
+    let inner_height = rect.height.saturating_sub(2);
+
+    if inner_width == 0 || inner_height == 0 {
+        return 0;
+    }
+
+    let total_visual: u16 = text
+        .lines
+        .iter()
+        .map(|linea| {
+            let contenido: String = linea.spans.iter().map(|s| s.content.as_ref()).collect();
+            visual_height(&contenido, inner_width)
+        })
+        .fold(0u16, |acc, h| acc.saturating_add(h));
+
+    total_visual.saturating_sub(inner_height)
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // LAYOUT DE BLOQUES DE CÓDIGO (hit-testing en el panel IA)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Calcula cuántas filas visuales ocupa una línea lógica
-/// con el mismo algoritmo que ratatui usa para Wrap { trim: true }.
+/// Calcula cuántas filas visuales ocupa una línea lógica tras el wrap.
 fn visual_height(line: &str, width: usize) -> u16 {
     if width == 0 {
         return 1;
@@ -473,12 +525,16 @@ fn visual_height(line: &str, width: usize) -> u16 {
 }
 
 /// Convierte rangos lógicos (antes del wrap) en rangos visuales (después del wrap).
+///
+/// Las coordenadas resultantes son **absolutas dentro del contenido markdown**:
+/// fila 0 es la primera línea visual del markdown, independientemente del
+/// scroll y del feedback de clipboard. events.rs compensará ambos valores al
+/// hacer el hit-test.
 fn logical_to_visual(
     text: &Text,
     ranges: &[CodeBlockRange],
     inner_width: usize,
 ) -> Vec<VisualCodeBlock> {
-    // Pre-calculamos la fila visual de inicio de cada línea lógica
     let mut visual_starts: Vec<u16> = Vec::with_capacity(text.lines.len() + 1);
     let mut acumulado: u16 = 0;
 
@@ -523,8 +579,6 @@ fn spinner_char() -> &'static str {
 // FUNCIONES AUXILIARES
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Construye el hint de teclas que se muestra en la barra inferior del terminal
-/// cuando el usuario está esperando la segunda tecla del prefijo.
 fn build_prefix_hint<'a>(app: &App, theme: &Theme) -> Line<'a> {
     if !app.ctrl_b_prefix {
         return Line::from("");
@@ -624,7 +678,6 @@ fn build_input_lines(
     show_cursor: bool,
 ) -> (Vec<Line<'static>>, usize) {
     let inner_width = inner_width.max(3);
-    // "↪ " ocupa 2 columnas
     let continuation_width = inner_width.saturating_sub(2);
 
     let mut lines: Vec<Line> = Vec::new();
@@ -635,7 +688,6 @@ fn build_input_lines(
 
     for (byte_i, c) in text.char_indices() {
         if c == '\n' {
-            // Dibujamos el cursor si cae justo antes del salto de línea
             if byte_i == cursor_pos && show_cursor && !cursor_dibujado {
                 spans.push(Span::styled(" ", theme.cursor));
                 cursor_dibujado = true;
@@ -669,7 +721,6 @@ fn build_input_lines(
         columnas_usadas += 1;
     }
 
-    // Cursor al final del texto (cuando el cursor está después del último char)
     if show_cursor && !cursor_dibujado {
         let capacidad_actual = if es_continuacion {
             continuation_width
@@ -692,10 +743,7 @@ fn build_input_lines(
 }
 
 /// Estiliza una línea completa del output de terminal.
-/// Retorna un `Line` con múltiples `Span` para resaltar elementos
-/// como carpetas, ejecutables, SUID o rutas de `find`.
 fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
-    // ── 1. Prioridades altas (toda la línea) ──────────────────────────────
     if line.starts_with("[>]") {
         return Line::from(Span::styled(line.to_string(), theme.title));
     }
@@ -708,7 +756,6 @@ fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
         return Line::from(Span::styled(line.to_string(), theme.ai_loading));
     }
 
-    // Colores para LinPEAS / WinPEAS
     if line.starts_with("[+]") {
         return Line::from(Span::styled(line.to_string(), theme.success));
     }
@@ -736,7 +783,6 @@ fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
         return Line::from(Span::styled(line.to_string(), theme.help));
     }
 
-    // ── 2. Rutas solas (salida de `find`) ─────────────────────────────────
     let recortada = line.trim();
     let es_ruta_sola = !recortada.is_empty()
         && !recortada.contains(' ')
@@ -756,7 +802,6 @@ fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
         return Line::from(Span::styled(line.to_string(), estilo));
     }
 
-    // ── 3. Salida de `ls -lah` (bloque de permisos al inicio) ─────────────
     let tokens = tokenize_line(line);
     let primer_token = tokens.first().map(|t| t.trim()).unwrap_or("");
 
@@ -773,11 +818,9 @@ fn style_output_line(line: &str, theme: &Theme) -> Line<'static> {
         return style_ls_line(line, &tokens, primer_token, theme);
     }
 
-    // ── 4. Fallback general (ls sin -l, whoami, etc.) ─────────────────────
     style_generic_line(&tokens, theme)
 }
 
-/// Tokeniza una línea preservando los espacios originales como parte del token.
 fn tokenize_line(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut inicio = 0;
@@ -807,7 +850,6 @@ fn style_ls_line(
     let tiene_sgid = matches!(chars.get(6), Some('s' | 'S'));
     let tiene_x = primer_token.contains('x');
 
-    // Estilo del nombre del archivo (último token en archivos normales)
     let estilo_nombre = if es_dir {
         theme.title
     } else if es_link {
@@ -832,7 +874,6 @@ fn style_ls_line(
         }
 
         let estilo = if i == 0 {
-            // Bloque de permisos
             if es_dir {
                 theme.title
             } else if tiene_suid || tiene_sgid {
@@ -847,10 +888,8 @@ fn style_ls_line(
         } else if palabra == "->" {
             theme.help
         } else if i == total - 1 && !es_link {
-            // Nombre del archivo en un archivo normal
             estilo_nombre
         } else if es_link && i == total - 1 {
-            // Destino del enlace simbólico
             theme.help_key
         } else if palabra.ends_with('/') {
             theme.title
@@ -859,7 +898,6 @@ fn style_ls_line(
         } else if palabra.ends_with('@') {
             theme.help_key
         } else {
-            // Dueño, tamaño, fecha, etc.
             theme.output_text
         };
 

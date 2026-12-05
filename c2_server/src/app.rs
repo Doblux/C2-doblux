@@ -9,20 +9,13 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 // ─── LayoutRects ─────────────────────────────────────────────────────────────
-//
-// Contiene los Rects calculados durante el último frame de render y los rangos
-// visuales de los bloques de código del panel IA.
-//
-// Se separa de App para evitar el anti-patrón Cell<T> que mezclaba estado de
-// render con estado de dominio. ui::draw retorna este struct y main.rs lo
-// pasa a los event handlers.
 
 /// Rango visual (después del wrap) de un bloque de código dentro del panel IA.
 #[derive(Clone, Debug)]
 pub struct VisualCodeBlock {
-    pub index: usize,   // índice en agente.ai_code_blocks
-    pub start_row: u16, // fila relativa al interior del panel (0 = primera línea visible)
-    pub end_row: u16,   // exclusiva
+    pub index: usize,
+    pub start_row: u16,
+    pub end_row: u16,
 }
 
 /// Estado de layout calculado por ui::draw en cada frame.
@@ -33,21 +26,38 @@ pub struct LayoutRects {
     pub output_rect: Option<Rect>,
     pub ai_panel_rect: Option<Rect>,
     pub ai_code_layout: Vec<VisualCodeBlock>,
+    /// Offset de feedback que se usó al calcular ai_code_layout en este frame.
+    /// Es 2 cuando hay ai_clipboard_feedback visible, 0 si no.
+    /// events.rs lo usa para compensar el hit-test.
+    pub ai_feedback_offset: u16,
 }
 
 impl LayoutRects {
     /// Hit-test: devuelve el índice del bloque de código bajo (col, row).
-    /// `col` y `row` son coordenadas absolutas de pantalla.
-    pub fn hit_test_code_block(&self, col: u16, row: u16) -> Option<usize> {
+    ///
+    /// El sistema de coordenadas de ai_code_layout usa filas visuales
+    /// **absolutas dentro del contenido** (0 = primera línea del markdown,
+    /// independientemente del scroll y del feedback de clipboard).
+    ///
+    /// Para convertir la fila de pantalla a fila de contenido necesitamos:
+    ///   fila_contenido = (row - inner_y) + ai_scroll_offset - ai_feedback_offset
+    ///
+    /// `ai_scroll_offset` y `ai_feedback_offset` los recibe el caller desde
+    /// el Agente y el LayoutRects respectivamente.
+    pub fn hit_test_code_block(
+        &self,
+        col: u16,
+        row: u16,
+        ai_scroll_offset: u16,
+        ai_feedback_offset: u16,
+    ) -> Option<usize> {
         let rect = self.ai_panel_rect?;
 
-        // Interior del Block (borde de 1 celda por lado)
         let inner_x = rect.x.saturating_add(1);
         let inner_y = rect.y.saturating_add(1);
         let inner_w = rect.width.saturating_sub(2);
         let inner_h = rect.height.saturating_sub(2);
 
-        // Verificamos que el cursor esté dentro del panel
         let fuera_del_panel = col < inner_x
             || col >= inner_x + inner_w
             || row < inner_y
@@ -57,11 +67,23 @@ impl LayoutRects {
             return None;
         }
 
-        let relative_row = row - inner_y;
+        // Fila relativa a la esquina superior del interior del panel.
+        let screen_row = row - inner_y;
+
+        // Si la fila cae dentro del bloque de feedback (siempre al principio),
+        // no hay bloque de código ahí.
+        if ai_feedback_offset > 0 && screen_row < ai_feedback_offset {
+            return None;
+        }
+
+        // Fila dentro del contenido markdown (descontamos feedback y sumamos scroll).
+        let content_row = screen_row
+            .saturating_sub(ai_feedback_offset)
+            .saturating_add(ai_scroll_offset);
 
         self.ai_code_layout
             .iter()
-            .find(|bloque| relative_row >= bloque.start_row && relative_row < bloque.end_row)
+            .find(|bloque| content_row >= bloque.start_row && content_row < bloque.end_row)
             .map(|bloque| bloque.index)
     }
 }
@@ -82,7 +104,6 @@ pub struct App {
     pub theme: Theme,
     pub theme_index: usize,
 
-    // Labels para el hint de teclas (provienen del config)
     pub key_prefix: String,
     pub key_rename: String,
     pub key_analyze: String,
@@ -91,9 +112,6 @@ pub struct App {
     pub key_select_prev: String,
     pub key_select_next: String,
 
-    /// Instancia única del portapapeles. Se mantiene viva toda la vida de la app
-    /// para que en Linux (X11/Wayland) el clipboard manager alcance a leer el
-    /// contenido antes de que el objeto se dropee.
     pub clipboard: Option<arboard::Clipboard>,
 }
 
@@ -174,7 +192,9 @@ impl App {
             ai_code_blocks: Vec::new(),
             ai_code_selection: usize::MAX,
             ai_clipboard_feedback: None,
-            ai_context: String::new(),  // sin contexto previo al conectar
+            ai_context: String::new(),
+            ai_scroll_offset: 0,
+            ai_auto_scroll: true,
         };
         self.agentes.push(nuevo_agente);
     }
@@ -193,15 +213,10 @@ impl App {
     pub fn apply_ai_response(&mut self, id: ConnId, text: String) {
         match self.agentes.iter_mut().find(|a| a.id == id) {
             Some(agente) => {
-                // Guardamos el contexto acumulado que la IA devolvió en esta respuesta.
-                // En la próxima consulta se reinyecta para que la IA arranque con
-                // todo lo que ya encontró.
                 if let Some(ctx) = extract_section(&text, "<<<CONTEXT_UPDATE>>>", "<<<END_CONTEXT>>>") {
                     agente.ai_context = truncate_to_bytes(ctx, 8_000);
                 }
 
-                // Mostramos al usuario solo la sección VECTORS.
-                // Si el modelo no respetó el formato (edge case), mostramos todo.
                 let display = extract_section(&text, "<<<VECTORS>>>", "<<<END_VECTORS>>>")
                     .unwrap_or_else(|| text.clone());
 
@@ -210,6 +225,9 @@ impl App {
                 agente.ai_clipboard_feedback = None;
                 agente.ai_response = display;
                 agente.ai_loading = false;
+                // Nueva respuesta: volvemos al principio del panel IA.
+                agente.ai_scroll_offset = 0;
+                agente.ai_auto_scroll = true;
             }
             None => {
                 eprintln!("[IA] Respuesta tardía ignorada: {id} ya no está conectado");
@@ -225,8 +243,10 @@ impl App {
                 agente.ai_clipboard_feedback = None;
                 agente.ai_response = format!("[Error IA] {err}");
                 agente.ai_loading = false;
-                // Nota: NO borramos ai_context en caso de error para no perder
-                // el contexto acumulado en análisis anteriores.
+                // Mantenemos ai_context para no perder lo acumulado.
+                // Volvemos arriba para que el error sea visible.
+                agente.ai_scroll_offset = 0;
+                agente.ai_auto_scroll = true;
             }
             None => {
                 eprintln!("[IA] Error tardío ignorado: {id} ya no está conectado ({err})");
@@ -234,7 +254,6 @@ impl App {
         }
     }
 
-    /// Copia `text` al portapapeles usando la instancia persistente.
     pub fn copy_to_clipboard(&mut self, text: &str) -> Result<(), String> {
         match self.clipboard.as_mut() {
             Some(cb) => cb
@@ -284,8 +303,6 @@ impl App {
 
 // ─── Helpers privados ─────────────────────────────────────────────────────────
 
-/// Extrae el texto entre `start_tag` y `end_tag` (excluyendo los delimitadores).
-/// Devuelve `None` si no encuentra alguno de los tags o si el contenido está vacío.
 fn extract_section(text: &str, start_tag: &str, end_tag: &str) -> Option<String> {
     let start = text.find(start_tag)? + start_tag.len();
     let end = text[start..].find(end_tag)? + start;
@@ -297,13 +314,10 @@ fn extract_section(text: &str, start_tag: &str, end_tag: &str) -> Option<String>
     }
 }
 
-/// Trunca `s` a `max_bytes` sin cortar un codepoint UTF-8.
-/// Garantía: el resultado siempre es UTF-8 válido.
 fn truncate_to_bytes(s: String, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s;
     }
-    // Retrocedemos desde max_bytes hasta encontrar un límite de char válido.
     let mut end = max_bytes;
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;

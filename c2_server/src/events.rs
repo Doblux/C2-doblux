@@ -1,7 +1,4 @@
 // src/events.rs
-//
-// Manejo de todos los eventos de entrada (teclado y ratón).
-// Separado de main.rs para mantener el loop principal limpio.
 
 use crate::agente::NO_CODE_SELECTION;
 use crate::app::{App, LayoutRects};
@@ -10,29 +7,40 @@ use crate::conn::ConnId;
 use crate::ui;
 use ratatui::crossterm::event::{self, KeyEvent, MouseEvent};
 
-/// Resultado de procesar un evento de teclado o ratón.
 pub enum EventOutcome {
-    /// Continuar el loop normalmente.
     Continue,
-    /// El usuario pidió salir.
     Quit,
-    /// Se pidió disparar un análisis de IA para este agente.
     RequestAiAnalysis {
         id: ConnId,
         ip: String,
         nombre: String,
         terminal_output: String,
-        /// Contexto acumulado de análisis anteriores sobre este agente.
-        /// Vacío en la primera consulta.
         ai_context: String,
     },
 }
 
-/// Evento de entrada unificado: teclado o ratón.
 pub enum AppEvent {
     Key(ratatui::crossterm::event::KeyEvent),
     Mouse(ratatui::crossterm::event::MouseEvent),
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Decide si las coordenadas del ratón caen dentro del panel IA.
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn mouse_en_panel_ia(mouse_col: u16, mouse_row: u16, layout: &LayoutRects) -> bool {
+    let Some(rect) = layout.ai_panel_rect else {
+        return false;
+    };
+    mouse_col >= rect.x
+        && mouse_col < rect.x + rect.width
+        && mouse_row >= rect.y
+        && mouse_row < rect.y + rect.height
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MANEJADOR DE RATÓN
+// ─────────────────────────────────────────────────────────────────────────────
 
 pub async fn handle_mouse(
     app: &mut App,
@@ -42,28 +50,80 @@ pub async fn handle_mouse(
     match mouse.kind {
         // ── Rueda arriba ──────────────────────────────────────────────────
         event::MouseEventKind::ScrollUp => {
-            if let Some(agente) = app.current_agent_mut() {
-                if agente.auto_scroll {
-                    agente.scroll_offset = layout
-                        .output_rect
-                        .map(|r| ui::compute_max_scroll(&agente.terminal_output, r))
-                        .unwrap_or(0);
-                    agente.auto_scroll = false;
+            if app.show_ai_panel
+                && !app.renaming
+                && mouse_en_panel_ia(mouse.column, mouse.row, layout)
+            {
+                // Scroll en el panel IA
+                if let Some(agente) = app.current_agent_mut() {
+                    if agente.ai_auto_scroll {
+                        // Materializamos el offset antes de decrementarlo
+                        agente.ai_scroll_offset = layout
+                            .ai_panel_rect
+                            .map(|r| {
+                                // Usamos md_text del último render; como no lo
+                                // tenemos aquí, conservamos el valor actual sin
+                                // cambios: el primer ScrollUp desactiva
+                                // ai_auto_scroll y el siguiente ya tiene el
+                                // offset correcto.
+                                let _ = r;
+                                agente.ai_scroll_offset
+                            })
+                            .unwrap_or(agente.ai_scroll_offset);
+                        agente.ai_auto_scroll = false;
+                    }
+                    agente.ai_scroll_offset = agente.ai_scroll_offset.saturating_sub(3);
+                    if agente.ai_scroll_offset == 0 {
+                        // No tiene sentido auto-scroll al principio, pero lo
+                        // dejamos en false para que el usuario no pierda la pos.
+                    }
                 }
-                agente.scroll_offset = agente.scroll_offset.saturating_sub(3);
+            } else {
+                // Scroll en el panel de terminal
+                if let Some(agente) = app.current_agent_mut() {
+                    if agente.auto_scroll {
+                        agente.scroll_offset = layout
+                            .output_rect
+                            .map(|r| ui::compute_max_scroll(&agente.terminal_output, r))
+                            .unwrap_or(0);
+                        agente.auto_scroll = false;
+                    }
+                    agente.scroll_offset = agente.scroll_offset.saturating_sub(3);
+                }
             }
         }
 
         // ── Rueda abajo ───────────────────────────────────────────────────
         event::MouseEventKind::ScrollDown => {
-            if let Some(agente) = app.current_agent_mut() {
-                let max = layout
-                    .output_rect
-                    .map(|r| ui::compute_max_scroll(&agente.terminal_output, r))
-                    .unwrap_or(0);
-                agente.scroll_offset = agente.scroll_offset.saturating_add(3).min(max);
-                if agente.scroll_offset >= max {
-                    agente.auto_scroll = true;
+            if app.show_ai_panel
+                && !app.renaming
+                && mouse_en_panel_ia(mouse.column, mouse.row, layout)
+            {
+                // Scroll en el panel IA
+                if let Some(agente) = app.current_agent_mut() {
+                    // El max_scroll real lo calcula ui::draw en cada frame;
+                    // aquí usamos un valor conservador: si ya teníamos
+                    // ai_auto_scroll no hay nada más que bajar.
+                    if !agente.ai_auto_scroll {
+                        agente.ai_scroll_offset = agente.ai_scroll_offset.saturating_add(3);
+                        // ui::draw clampea al máximo real en cada frame, así que
+                        // sobrepasar no rompe nada; lo haremos igual por claridad.
+                        // Activamos auto_scroll si llegamos al final aproximado.
+                        // Como no tenemos el max aquí, lo dejamos al frame de ui.
+                    }
+                    // Si ya estamos en auto_scroll, no hay acción: ya estamos al final.
+                }
+            } else {
+                // Scroll en el panel de terminal
+                if let Some(agente) = app.current_agent_mut() {
+                    let max = layout
+                        .output_rect
+                        .map(|r| ui::compute_max_scroll(&agente.terminal_output, r))
+                        .unwrap_or(0);
+                    agente.scroll_offset = agente.scroll_offset.saturating_add(3).min(max);
+                    if agente.scroll_offset >= max {
+                        agente.auto_scroll = true;
+                    }
                 }
             }
         }
@@ -71,7 +131,20 @@ pub async fn handle_mouse(
         // ── Hover: selección de bloque de código ──────────────────────────
         event::MouseEventKind::Moved => {
             if app.show_ai_panel && !app.renaming {
-                let hit = layout.hit_test_code_block(mouse.column, mouse.row);
+                // Pasamos ai_scroll_offset y ai_feedback_offset para que
+                // hit_test_code_block use el sistema de coordenadas correcto.
+                let (scroll, feedback_off) = app
+                    .current_agent()
+                    .map(|a| (a.ai_scroll_offset, layout.ai_feedback_offset))
+                    .unwrap_or((0, 0));
+
+                let hit = layout.hit_test_code_block(
+                    mouse.column,
+                    mouse.row,
+                    scroll,
+                    feedback_off,
+                );
+
                 if let Some(agente) = app.current_agent_mut() {
                     match hit {
                         Some(idx) if agente.ai_code_selection != idx => {
@@ -111,7 +184,20 @@ pub async fn handle_mouse(
 
             // 2. Click sobre bloque de código del panel IA
             if app.show_ai_panel && !app.renaming {
-                if let Some(idx) = layout.hit_test_code_block(mouse.column, mouse.row) {
+                // Usamos los mismos offsets que en Moved para garantizar
+                // que el índice devuelto coincide exactamente con lo que
+                // el usuario ve en pantalla.
+                let (scroll, feedback_off) = app
+                    .current_agent()
+                    .map(|a| (a.ai_scroll_offset, layout.ai_feedback_offset))
+                    .unwrap_or((0, 0));
+
+                if let Some(idx) = layout.hit_test_code_block(
+                    mouse.column,
+                    mouse.row,
+                    scroll,
+                    feedback_off,
+                ) {
                     let code_opt = app
                         .current_agent()
                         .and_then(|a| a.ai_code_blocks.get(idx).cloned());
@@ -125,6 +211,9 @@ pub async fn handle_mouse(
                                     agente.set_clipboard_feedback(format!(
                                         "✓ Copiado al portapapeles ({n} chars)"
                                     ));
+                                    // Mantenemos la selección actual: el usuario
+                                    // sigue con el cursor encima del bloque.
+                                    // set_code_selection ya fue llamado por Moved.
                                 }
                                 Err(e) => {
                                     agente.set_clipboard_feedback(format!("✗ {e}"));
@@ -142,39 +231,39 @@ pub async fn handle_mouse(
     EventOutcome::Continue
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// MANEJADOR DE TECLADO
+// ─────────────────────────────────────────────────────────────────────────────
+
 pub async fn handle_key(
     app: &mut App,
     key: KeyEvent,
     keymap: &mut Keymap,
     layout: &LayoutRects,
 ) -> EventOutcome {
-    // ── 1. Modo renaming (modal, fuera del Keymap) ────────────────────────
     if app.renaming {
         handle_rename_key(app, key);
         return EventOutcome::Continue;
     }
 
-    // ── 2. Ctrl+C siempre sale ────────────────────────────────────────────
     let ctrl_c = key.modifiers.contains(event::KeyModifiers::CONTROL)
         && key.code == event::KeyCode::Char('c');
     if ctrl_c {
         return EventOutcome::Quit;
     }
 
-    // ── 3. Keymap (acciones configurables detrás del prefix) ──────────────
     if let Some(action) = keymap.handle_key_event(key) {
         let outcome = handle_action(app, action).await;
         app.ctrl_b_prefix = keymap.awaiting_prefix;
         return outcome;
     }
 
-    // Sincronizamos el estado del prefix después de que el keymap lo procesó
     app.ctrl_b_prefix = keymap.awaiting_prefix;
     if keymap.awaiting_prefix {
         return EventOutcome::Continue;
     }
 
-    // ── 4. Alt+Up / Alt+Down: historial de comandos ───────────────────────
+    // Alt+Up / Alt+Down: historial de comandos
     if key.modifiers.contains(event::KeyModifiers::ALT) {
         match key.code {
             event::KeyCode::Up => {
@@ -201,7 +290,6 @@ pub async fn handle_key(
         }
     }
 
-    // ── 5. Input normal del agente ────────────────────────────────────────
     handle_input_key(app, key, layout);
 
     EventOutcome::Continue
@@ -266,8 +354,6 @@ async fn handle_action(app: &mut App, action: Action) -> EventOutcome {
         }
 
         Action::Analyze => {
-            // Recolectamos los datos necesarios antes de mutar app.
-            // Incluimos ai_context para que la IA arranque con todo lo que ya sabe.
             let analysis_data = app.current_agent().map(|agente| {
                 (
                     agente.id,

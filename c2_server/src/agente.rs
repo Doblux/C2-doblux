@@ -27,6 +27,11 @@ pub struct Agente {
     /// Resumen acumulado generado por la IA tras cada análisis.
     /// Se reinyecta como contexto en la siguiente petición.
     pub ai_context: String,
+    /// Scroll vertical del panel IA, en filas visuales (tras el wrap).
+    pub ai_scroll_offset: u16,
+    /// Si true, el panel IA sigue el final del contenido automáticamente.
+    /// Se desactiva en cuanto el usuario hace scroll manual hacia arriba.
+    pub ai_auto_scroll: bool,
 }
 
 /// Índice "ninguno seleccionado (codigo de ia)".
@@ -43,8 +48,6 @@ impl Agente {
         if self.history.is_empty() {
             return None;
         }
-        // Nos movemos hacia atrás (hacia comandos más viejos)
-        // Solo restamos si no estamos ya en el primer comando (índice 0)
         if self.history_index > 0 {
             self.history_index -= 1;
         }
@@ -55,13 +58,9 @@ impl Agente {
         if self.history.is_empty() {
             return None;
         }
-        // Nos movemos hacia adelante (hacia comandos más nuevos o el prompt vacío)
-        // Solo sumamos si no estamos ya en el prompt vacío (índice == len)
         if self.history_index < self.history.len() {
             self.history_index += 1;
         }
-
-        // Si llegamos al final, significa que estamos en la "línea en blanco" actual
         if self.history_index == self.history.len() {
             Some(String::new())
         } else {
@@ -275,9 +274,6 @@ impl Agente {
             payload.push(b'\n');
         }
 
-        // tx_out.send es barato (no bloquea el socket directamente).
-        // Si falla, el writer ya cerró → la conexión está muerta.
-
         match self.tx_out.try_send(payload) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -305,14 +301,10 @@ impl Agente {
         const MAX_HISTORY: usize = 100;
 
         if !texto_enviado.is_empty() {
-            self.history.push_back(texto_enviado); // O(1)
-
-            // Si nos pasamos del límite, sacamos el más viejo del frente en O(1)
-            // arreglo circular
+            self.history.push_back(texto_enviado);
             if self.history.len() > MAX_HISTORY {
-                self.history.pop_front(); // O(1) (magia del VecDeque)
+                self.history.pop_front();
             }
-            // Reseteamos el índice al final para el próximo comando
             self.history_index = self.history.len();
         }
     }
@@ -344,36 +336,27 @@ impl Agente {
             return None;
         }
 
-        // Agregamos el nuevo texto al buffer de la terminal
         self.terminal_output.push_str(&texto);
 
         const MAX_BYTES: usize = 100_000;
 
         if self.terminal_output.len() > MAX_BYTES {
-            // Buscamos el último salto de línea antes de llegar al límite
-            // para no cortar una línea a la mitad.
             let mut split_byte = 0;
-            let search_start = self.terminal_output.len() - 50_000; // Dejamos los últimos 50 KB
+            let search_start = self.terminal_output.len() - 50_000;
 
             if let Some(idx) = self.terminal_output[..search_start].rfind('\n') {
                 split_byte = idx + 1;
             }
 
             if split_byte > 0 {
-                // 1. Extraemos lo viejo
                 let to_archive = self.terminal_output[..split_byte].to_string();
-
-                // 2. Dejamos solo lo nuevo
                 self.terminal_output = self.terminal_output[split_byte..].to_string();
-
-                // 3. Avisamos en la UI
                 self.terminal_output.insert_str(
                     0,
                     "[!] [SISTEMA] Buffer de 100 KB alcanzado.\n\
                      [!] [SISTEMA] Output anterior guardado en disco.\n\
                      [!] [SISTEMA] Pantalla limpiada.\n\n",
                 );
-
                 return Some(to_archive);
             }
         }
@@ -402,7 +385,6 @@ impl Agente {
                 }
                 Event::End(TagEnd::CodeBlock) => {
                     if in_code {
-                        // Quitamos el salto final que suele dejar pulldown
                         let cleaned = current.trim_end_matches('\n').to_string();
                         if !cleaned.is_empty() {
                             blocks.push(cleaned);
@@ -445,24 +427,14 @@ impl Agente {
         if data.is_empty() {
             return false;
         }
-
-        // 1. Si hay bytes nulos, es 100% binario (ej. ejecutables, imágenes)
         if data.contains(&0) {
             return true;
         }
-
-        // 2. Verificamos si es UTF-8 válido
         let lossy = String::from_utf8_lossy(data);
-
-        // Los códigos ANSI son UTF-8 válidos, así que no cuentan como error.
-        // Si hay caracteres de reemplazo (â€¦), significa que los bytes no son texto.
         let replacement_chars = lossy.chars().filter(|&c| c == '\u{FFFD}').count();
-
         if replacement_chars > 0 {
-            // Si más del 10% del texto es basura inválida, es binario.
             return replacement_chars as f32 / lossy.len() as f32 > 0.10;
         }
-
         false
     }
 
@@ -475,23 +447,19 @@ impl Agente {
         while let Some(c) = chars.next() {
             match c {
                 '\n' | '\t' => out.push(c),
-                // Descartamos '\r' y retrocesos
                 '\r' | '\u{0008}' => { /* descartado */ }
                 '\u{1b}' => {
                     match chars.peek().copied() {
                         Some('[') => {
-                            // Secuencia de Control de Terminal (CSI) ej: \x1b[0;34m
                             chars.next();
                             while let Some(&n) = chars.peek() {
                                 chars.next();
-                                // Las secuencias CSI terminan con una letra o caracteres especiales
                                 if n.is_ascii_alphabetic() || n == '~' || n == '@' || n == '`' {
                                     break;
                                 }
                             }
                         }
                         Some(']') => {
-                            // Secuencia OSC (títulos de ventana, etc.)
                             chars.next();
                             while let Some(n) = chars.next() {
                                 if n == '\u{0007}' {
@@ -508,7 +476,7 @@ impl Agente {
                         }
                     }
                 }
-                c if c.is_control() => out.push(' '), // Otros controles se vuelven espacio
+                c if c.is_control() => out.push(' '),
                 c => out.push(c),
             }
         }
