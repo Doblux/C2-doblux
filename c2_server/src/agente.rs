@@ -22,6 +22,305 @@ const ARCHIVE_NOTICE: &str = "[!] [SISTEMA] Buffer de 100 KB alcanzado.\n\
                               [!] [SISTEMA] Output anterior guardado en disco.\n\
                               [!] [SISTEMA] Pantalla limpiada.\n\n";
 
+// ── Detección de salida binaria ───────────────────────────────────────────────
+//
+// El detector es incremental: los reads de TCP no respetan límites de UTF-8 ni
+// de secuencias ANSI. Por eso no alcanza con mirar cada chunk aislado. El estado
+// se conserva por agente y se resetea al limpiar o al enviar un comando nuevo.
+
+/// Máximo de bytes que ignoramos dentro de una misma secuencia de escape.
+/// Evita que un ESC suelto seguido de datos binarios silencie el detector
+/// durante todo el resto del stream.
+const MAX_ESCAPE_SEQ_BYTES: u32 = 16_384;
+
+/// Ventana de evidencia. Al llenarse sin decidir, se descarta para no acumular
+/// controles aislados durante horas.
+const BINARY_WINDOW_BYTES: u32 = 4_096;
+
+/// Mínimo de bytes completos antes de decidir por proporción. Las muestras
+/// chicas solo se marcan si la evidencia es muy fuerte.
+const BINARY_MIN_SAMPLE_BYTES: u32 = 64;
+
+// Umbrales conservadores: el texto normal no tiene controles raros y, si es
+// UTF-8, no tiene bytes inválidos. Un texto en encoding legacy (por ejemplo
+// Latin-1) puede tener bytes inválidos, pero no controles; por eso se exige
+// una proporción muy alta de inválidos para marcarlo sin otras señales.
+const CONTROL_RATIO_PERCENT: u32 = 10;
+const INVALID_UTF8_RATIO_PERCENT: u32 = 60;
+const MIXED_RATIO_PERCENT: u32 = 5;
+const STRONG_EVIDENCE_BYTES: u32 = 4;
+const STRONG_EVIDENCE_PERCENT: u32 = 30;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum EscapeState {
+    #[default]
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    Csi,
+    Osc,
+    OscEscape,
+    ControlString,
+    ControlStringEscape,
+}
+
+/// Clasificador de binario con estado entre chunks.
+///
+/// No es un emulador de terminal: solo distingue bytes que pertenecen a texto
+/// UTF-8/ANSI válido de bytes de control o UTF-8 inválido que sugieren datos
+/// binarios.
+#[derive(Debug, Default)]
+pub(crate) struct BinaryDetector {
+    /// Bytes de una secuencia UTF-8 que quedó incompleta al final del chunk.
+    pending_utf8: Vec<u8>,
+    /// Continuaciones UTF-8 que todavía faltan para completar la secuencia.
+    utf8_need: u8,
+    /// Rango permitido para la primera continuación (evita overlong/surrogates).
+    utf8_second_min: u8,
+    utf8_second_max: u8,
+    utf8_check_second: bool,
+    /// Estado del parser ANSI, persistente entre chunks.
+    escape: EscapeState,
+    escape_len: u32,
+    /// Evidencia acumulada en la ventana actual.
+    control_bytes: u32,
+    invalid_utf8_bytes: u32,
+    scanned_bytes: u32,
+}
+
+impl BinaryDetector {
+    /// Descarta todo el estado. Se usa al limpiar la pantalla o al enviar un
+    /// comando nuevo, para no arrastrar evidencia de una salida anterior.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Procesa un chunk y devuelve `true` si debe tratarse como binario.
+    pub(crate) fn feed(&mut self, data: &[u8]) -> bool {
+        let mut i = 0;
+
+        while i < data.len() {
+            let byte = data[i];
+
+            // NUL no aparece en salida de terminal de texto y es la señal más
+            // fuerte. No depende de la ventana ni del estado del parser.
+            if byte == 0 {
+                // El NUL invalida cualquier secuencia a medias: arrancamos de
+                // cero para el próximo chunk, que decidirá si vuelve el texto.
+                self.reset();
+                return true;
+            }
+
+            // Dentro de una secuencia ANSI no se valida UTF-8 byte a byte:
+            // OSC y DCS pueden contener texto o payloads que no son UTF-8.
+            if self.escape != EscapeState::Ground {
+                self.scan_ansi_byte(byte);
+                i += 1;
+                continue;
+            }
+
+            // Continuación de una secuencia UTF-8 empezada en un chunk previo.
+            if self.utf8_need > 0 {
+                let in_range = if self.utf8_check_second {
+                    (self.utf8_second_min..=self.utf8_second_max).contains(&byte)
+                } else {
+                    (0x80..=0xBF).contains(&byte)
+                };
+
+                if in_range {
+                    self.pending_utf8.push(byte);
+                    self.utf8_need -= 1;
+                    self.utf8_check_second = false;
+                    if self.utf8_need == 0 {
+                        self.scanned_bytes += self.pending_utf8.len() as u32;
+                        self.pending_utf8.clear();
+                    }
+                    i += 1;
+                    continue;
+                }
+
+                // La secuencia quedó truncada por un byte que no es
+                // continuación válida: contamos lo pendiente como inválido y
+                // reprocesamos el byte actual como si fuera un inicio nuevo.
+                self.invalid_utf8_bytes += self.pending_utf8.len() as u32;
+                self.scanned_bytes += self.pending_utf8.len() as u32;
+                self.pending_utf8.clear();
+                self.utf8_need = 0;
+                self.utf8_check_second = false;
+                continue;
+            }
+
+            match byte {
+                b'\x1b' => {
+                    self.scanned_bytes += 1;
+                    self.escape = EscapeState::Escape;
+                    self.escape_len = 0;
+                }
+                // Controles con semántica de texto/terminal esperada.
+                0x07..=0x0D => {
+                    self.scanned_bytes += 1;
+                }
+                0x20..=0x7E => {
+                    self.scanned_bytes += 1;
+                }
+                // Controles C0 no esperados y DEL: evidencia, no decisión
+                // inmediata (un chunk chico puede traer uno solo).
+                0x01..=0x06 | 0x0E..=0x1A | 0x1C..=0x1F | 0x7F => {
+                    self.scanned_bytes += 1;
+                    self.control_bytes += 1;
+                }
+                // Inicios UTF-8 válidos. Se cuentan recién al completarse.
+                0xC2..=0xDF => self.start_utf8(byte, 1, 0x80, 0xBF),
+                0xE0 => self.start_utf8(byte, 2, 0xA0, 0xBF),
+                0xE1..=0xEC | 0xEE..=0xEF => self.start_utf8(byte, 2, 0x80, 0xBF),
+                0xED => self.start_utf8(byte, 2, 0x80, 0x9F),
+                0xF0 => self.start_utf8(byte, 3, 0x90, 0xBF),
+                0xF1..=0xF3 => self.start_utf8(byte, 3, 0x80, 0xBF),
+                0xF4 => self.start_utf8(byte, 3, 0x80, 0x8F),
+                // 0x80..=0xC1 y 0xF5..=0xFF no son inicios UTF-8 válidos.
+                _ => {
+                    self.scanned_bytes += 1;
+                    self.invalid_utf8_bytes += 1;
+                }
+            }
+
+            i += 1;
+        }
+
+        self.evaluate()
+    }
+
+    fn start_utf8(&mut self, byte: u8, need: u8, second_min: u8, second_max: u8) {
+        self.pending_utf8.clear();
+        self.pending_utf8.push(byte);
+        self.utf8_need = need;
+        self.utf8_second_min = second_min;
+        self.utf8_second_max = second_max;
+        self.utf8_check_second = true;
+    }
+
+    fn scan_ansi_byte(&mut self, byte: u8) {
+        self.scanned_bytes += 1;
+        self.escape_len = self.escape_len.saturating_add(1);
+
+        if self.escape_len > MAX_ESCAPE_SEQ_BYTES {
+            self.escape = EscapeState::Ground;
+            self.escape_len = 0;
+            return;
+        }
+
+        // Los controles C0 que no son parte normal de una secuencia ANSI
+        // también son evidencia. NUL ya se manejó antes de entrar acá.
+        if byte != 0x1B && ((byte < 0x20 && !is_allowed_text_control(byte)) || byte == 0x7F) {
+            self.control_bytes += 1;
+        }
+
+        // CSI y los escapes cortos deben ser ASCII. Un byte alto ahí indica
+        // corrupción o datos binarios. En OSC/DCS no se valida: pueden llevar
+        // texto UTF-8 legítimo o payloads de aplicaciones.
+        if byte >= 0x80
+            && matches!(
+                self.escape,
+                EscapeState::Escape | EscapeState::EscapeIntermediate | EscapeState::Csi
+            )
+        {
+            self.invalid_utf8_bytes += 1;
+        }
+
+        self.escape = match self.escape {
+            EscapeState::OscEscape => match byte {
+                b'\\' => EscapeState::Ground,
+                0x1B => EscapeState::OscEscape,
+                _ => EscapeState::Osc,
+            },
+            EscapeState::ControlStringEscape => match byte {
+                b'\\' => EscapeState::Ground,
+                0x1B => EscapeState::ControlStringEscape,
+                _ => EscapeState::ControlString,
+            },
+            EscapeState::Ground => EscapeState::Ground,
+            EscapeState::Osc => match byte {
+                0x07 => EscapeState::Ground,
+                0x1B => EscapeState::OscEscape,
+                _ => EscapeState::Osc,
+            },
+            EscapeState::ControlString => match byte {
+                0x1B => EscapeState::ControlStringEscape,
+                _ => EscapeState::ControlString,
+            },
+            _ if byte == 0x1B => {
+                self.escape_len = 0;
+                EscapeState::Escape
+            }
+            EscapeState::Escape => match byte {
+                b'[' => EscapeState::Csi,
+                b']' => EscapeState::Osc,
+                b'P' | b'X' | b'^' | b'_' => EscapeState::ControlString,
+                0x20..=0x2F => EscapeState::EscapeIntermediate,
+                0x30..=0x7E => EscapeState::Ground,
+                _ => EscapeState::Ground,
+            },
+            EscapeState::EscapeIntermediate => match byte {
+                0x20..=0x2F => EscapeState::EscapeIntermediate,
+                0x30..=0x7E => EscapeState::Ground,
+                _ => EscapeState::Ground,
+            },
+            EscapeState::Csi => {
+                if (0x40..=0x7E).contains(&byte) {
+                    EscapeState::Ground
+                } else {
+                    EscapeState::Csi
+                }
+            }
+        };
+
+        if self.escape == EscapeState::Ground {
+            self.escape_len = 0;
+        }
+    }
+
+    fn evaluate(&mut self) -> bool {
+        let total = self.scanned_bytes;
+        if total == 0 {
+            return false;
+        }
+
+        let suspicious = self.control_bytes.saturating_add(self.invalid_utf8_bytes);
+        let control_pct = self.control_bytes.saturating_mul(100) / total;
+        let invalid_pct = self.invalid_utf8_bytes.saturating_mul(100) / total;
+
+        let strong = suspicious >= STRONG_EVIDENCE_BYTES
+            && suspicious.saturating_mul(100) >= total.saturating_mul(STRONG_EVIDENCE_PERCENT);
+
+        let by_ratio = total >= BINARY_MIN_SAMPLE_BYTES
+            && (control_pct >= CONTROL_RATIO_PERCENT
+                || invalid_pct >= INVALID_UTF8_RATIO_PERCENT
+                || (control_pct >= MIXED_RATIO_PERCENT && invalid_pct >= MIXED_RATIO_PERCENT));
+
+        let binary = strong || by_ratio;
+
+        if binary {
+            // Un chunk marcado como binario invalida secuencias a medias:
+            // el próximo chunk se evalúa desde cero.
+            self.reset();
+        } else if total >= BINARY_WINDOW_BYTES {
+            self.reset_evidence();
+        }
+
+        binary
+    }
+
+    fn reset_evidence(&mut self) {
+        self.control_bytes = 0;
+        self.invalid_utf8_bytes = 0;
+        self.scanned_bytes = 0;
+    }
+}
+
+fn is_allowed_text_control(byte: u8) -> bool {
+    matches!(byte, 0x07 | 0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x1B)
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct Agente {
@@ -40,6 +339,9 @@ pub struct Agente {
     pub ai_response: String,
     pub ai_loading: bool,
     pub binary_mode: bool,
+    /// Estado del clasificador binario; evita falsos positivos cuando UTF-8 o
+    /// las secuencias ANSI quedan partidos entre dos reads.
+    pub(crate) binary_detector: BinaryDetector,
     pub history: VecDeque<String>,
     pub history_index: usize,
     pub ai_code_blocks: Vec<String>,
@@ -319,6 +621,7 @@ impl Agente {
             self.scroll_offset = 0;
             self.auto_scroll = true;
             self.binary_mode = false;
+            self.binary_detector.reset();
             self.terminal_input.clear();
             self.cursor_pos = 0;
             self.guardar_en_historial(cmd);
@@ -349,6 +652,7 @@ impl Agente {
         self.cursor_pos = 0;
         self.auto_scroll = true;
         self.binary_mode = false;
+        self.binary_detector.reset();
         Ok(())
     }
 
@@ -374,7 +678,7 @@ impl Agente {
             return;
         }
 
-        if Self::looks_binary(data) {
+        if self.looks_binary(data) {
             if !self.binary_mode {
                 self.binary_mode = true;
                 self.push_output(
@@ -455,19 +759,14 @@ impl Agente {
 
     // ── PRIVADO ──────────────────────────────────────────────────────────────
 
-    fn looks_binary(data: &[u8]) -> bool {
-        if data.is_empty() {
-            return false;
-        }
-        if data.contains(&0) {
-            return true;
-        }
-        let lossy = String::from_utf8_lossy(data);
-        let replacement_chars = lossy.chars().filter(|&c| c == '\u{FFFD}').count();
-        if replacement_chars > 0 {
-            return replacement_chars as f32 / lossy.len() as f32 > 0.10;
-        }
-        false
+    /// Clasifica el chunk actual como binario usando el estado acumulado.
+    ///
+    /// A diferencia de la versión anterior, no usa `from_utf8_lossy` por chunk:
+    /// un carácter UTF-8 o una secuencia ANSI partida entre dos reads no cuenta
+    /// como evidencia. Las secuencias ANSI válidas se ignoran y los bytes de
+    /// control no esperados se acumulan en una ventana por agente.
+    fn looks_binary(&mut self, data: &[u8]) -> bool {
+        self.binary_detector.feed(data)
     }
 
     /// Convierte bytes de red a texto limpio para el terminal.
@@ -629,7 +928,8 @@ pub fn archive_old_output(buffer: &mut String) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ARCHIVE_NOTICE, Agente, MAX_OUTPUT_BYTES, archive_old_output, archive_split_index,
+        ARCHIVE_NOTICE, Agente, BinaryDetector, MAX_OUTPUT_BYTES, archive_old_output,
+        archive_split_index,
     };
     use std::collections::VecDeque;
 
@@ -651,6 +951,7 @@ mod tests {
             ai_response: String::new(),
             ai_loading: false,
             binary_mode: false,
+            binary_detector: BinaryDetector::default(),
             history: VecDeque::new(),
             history_index: 0,
             ai_code_blocks: Vec::new(),
@@ -852,5 +1153,156 @@ mod tests {
             "cola ({cola_len}) + aviso ({}) = {total} > {MAX_OUTPUT_BYTES}",
             ARCHIVE_NOTICE.len()
         );
+    }
+
+    // ── Detección binaria ─────────────────────────────────────────────────
+
+    #[test]
+    fn nul_es_binario_inmediato() {
+        let mut detector = BinaryDetector::default();
+        assert!(detector.feed(b"texto\0normal"));
+    }
+
+    #[test]
+    fn texto_utf8_multibyte_no_es_binario() {
+        let mut detector = BinaryDetector::default();
+        assert!(!detector.feed("ñandú, 中文, emoji 😀\n".as_bytes()));
+    }
+
+    #[test]
+    fn texto_con_ansi_no_es_binario() {
+        let mut detector = BinaryDetector::default();
+        let chunk = b"\x1b[31mhola\x1b[0m \x1b]0;titulo\x07\n\x1b[?25l";
+        assert!(!detector.feed(chunk));
+    }
+
+    #[test]
+    fn un_control_aislado_no_marca_binario() {
+        let mut detector = BinaryDetector::default();
+        // Un solo byte de control en un chunk chico no debe alcanzar el umbral.
+        assert!(!detector.feed(b"hola\x01mundo"));
+    }
+
+    #[test]
+    fn ansi_partido_en_cualquier_posicion_no_es_binario() {
+        let secuencia = b"\x1b[38;2;255;0;0mhola\x1b[0m\x1b]0;titulo\x07";
+
+        for split in 0..=secuencia.len() {
+            let mut detector = BinaryDetector::default();
+            assert!(
+                !detector.feed(&secuencia[..split]),
+                "primera parte del split {split} activó binario"
+            );
+            assert!(
+                !detector.feed(&secuencia[split..]),
+                "segunda parte del split {split} activó binario"
+            );
+        }
+    }
+
+    #[test]
+    fn utf8_partido_byte_a_byte_no_es_binario() {
+        let mut detector = BinaryDetector::default();
+
+        for byte in "中文áéíóú😀".as_bytes() {
+            assert!(
+                !detector.feed(&[*byte]),
+                "el byte {byte:#04x} activó binario"
+            );
+        }
+    }
+
+    #[test]
+    fn ansi_partido_no_es_binario() {
+        let mut detector = BinaryDetector::default();
+        let chunks: [&[u8]; 8] = [
+            b"\x1b",
+            b"[3",
+            b"1mhola",
+            b"\x1b]0;t",
+            "ítulo ñ".as_bytes(),
+            b"\x1b",
+            b"\\",
+            b"mundo",
+        ];
+
+        for chunk in chunks {
+            assert!(!detector.feed(chunk), "el chunk {chunk:?} activó binario");
+        }
+    }
+
+    #[test]
+    fn continuacion_utf8_aislada_no_es_binario() {
+        let mut detector = BinaryDetector::default();
+        // Un read que empieza con un byte de continuación no debe bastar para
+        // marcar binario; el byte de inicio pudo haber quedado en el chunk previo.
+        assert!(!detector.feed(&[0xB8]));
+    }
+
+    #[test]
+    fn binario_con_controles_no_es_texto() {
+        let mut detector = BinaryDetector::default();
+        let mut chunk = Vec::new();
+
+        for _ in 0..32 {
+            chunk.extend_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+        }
+
+        assert!(detector.feed(&chunk));
+    }
+
+    #[test]
+    fn binario_por_controles_en_chunks_chicos_se_detecta() {
+        let mut detector = BinaryDetector::default();
+        let mut marcado = false;
+
+        // Los controles llegan de a un byte, como podría partir TCP un stream.
+        for _ in 0..8 {
+            marcado |= detector.feed(&[0x01]);
+        }
+
+        assert!(
+            marcado,
+            "los controles repartidos en chunks no se detectaron"
+        );
+    }
+
+    #[test]
+    fn binario_utf8_invalido_no_es_texto() {
+        let mut detector = BinaryDetector::default();
+        assert!(detector.feed(&[0xFF; 128]));
+    }
+
+    #[test]
+    fn texto_latino1_no_se_confunde_con_binario() {
+        let mut detector = BinaryDetector::default();
+        // Latin-1: varios bytes altos inválidos en UTF-8, pero sin controles.
+        let muestra = b"El ni\xf1o comi\xf3 pur\xe9 de pl\xe1tano y caf\xe9. ";
+
+        for _ in 0..8 {
+            assert!(!detector.feed(muestra), "Latin-1 marcado como binario");
+        }
+    }
+
+    #[test]
+    fn append_terminal_output_no_activa_binario_con_utf8_partido() {
+        let mut agente = test_agente();
+
+        for chunk in "ñandú 中文 😀\n".as_bytes().chunks(1) {
+            agente.append_terminal_output(chunk);
+            assert!(!agente.binary_mode, "el chunk {chunk:?} activó binario");
+        }
+    }
+
+    #[test]
+    fn append_terminal_output_recupera_texto_tras_binario() {
+        let mut agente = test_agente();
+
+        agente.append_terminal_output(b"\0");
+        assert!(agente.binary_mode);
+
+        agente.append_terminal_output(b"texto normal\n");
+        assert!(!agente.binary_mode);
+        assert!(agente.terminal_output.contains("FIN BINARIO"));
     }
 }

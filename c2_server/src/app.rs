@@ -1,6 +1,6 @@
 // src/app.rs
 
-use crate::agente::Agente;
+use crate::agente::{Agente, BinaryDetector};
 use crate::conn::ConnId;
 use crate::theme::Theme;
 use ratatui::layout::Rect;
@@ -212,6 +212,7 @@ impl App {
             ai_response: String::new(),
             ai_loading: false,
             binary_mode: false,
+            binary_detector: BinaryDetector::default(),
             history: VecDeque::new(),
             history_index: 0,
             ai_code_blocks: Vec::new(),
