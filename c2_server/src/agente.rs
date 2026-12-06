@@ -561,6 +561,38 @@ pub struct Agente {
 pub const NO_CODE_SELECTION: usize = usize::MAX;
 
 impl Agente {
+    /// Construye un agente con estado inicial limpio. El llamador completa los
+    /// datos de presentación (nombre, banner de conexión) cuando los tenga.
+    pub fn new(id: ConnId, ip: String, tx_out: mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            id,
+            ip,
+            tx_out,
+            nombre: String::new(),
+            backup_nombre: None,
+            terminal_output: String::new(),
+            terminal_input: String::new(),
+            cursor_pos: 0,
+            scroll_offset: 0,
+            auto_scroll: true,
+            ai_response: String::new(),
+            ai_loading: false,
+            ai_request_id: 0,
+            binary_mode: false,
+            binary_detector: BinaryDetector::default(),
+            text_decoder: TextDecoder::default(),
+            history: VecDeque::new(),
+            history_index: 0,
+            ai_code_blocks: Vec::new(),
+            ai_code_selection: NO_CODE_SELECTION,
+            ai_clipboard_feedback: None,
+            ai_context: String::new(),
+            ai_scroll_offset: 0,
+            ai_auto_scroll: true,
+            pending_archive: String::new(),
+        }
+    }
+
     /// Inserta `c` en la posición del cursor y avanza cursor_pos por los bytes que ocupa el char.
     pub fn insert_char(&mut self, c: char) {
         self.terminal_input.insert(self.cursor_pos, c);
@@ -1087,39 +1119,18 @@ mod tests {
         ARCHIVE_NOTICE, Agente, BinaryDetector, MAX_ESCAPE_SEQ_BYTES, MAX_OUTPUT_BYTES,
         TextDecoder, archive_old_output, archive_split_index,
     };
-    use std::collections::VecDeque;
 
     /// Construye un Agente mínimo para tests de buffer, sin red real.
     fn test_agente() -> Agente {
         let (tx_out, _rx_out) = tokio::sync::mpsc::channel(1);
 
-        Agente {
-            id: crate::conn::ConnId::test(1),
-            ip: "127.0.0.1:1".to_string(),
+        let mut agente = Agente::new(
+            crate::conn::ConnId::test(1),
+            "127.0.0.1:1".to_string(),
             tx_out,
-            nombre: "test".to_string(),
-            backup_nombre: None,
-            terminal_output: String::new(),
-            terminal_input: String::new(),
-            cursor_pos: 0,
-            scroll_offset: 0,
-            auto_scroll: true,
-            ai_response: String::new(),
-            ai_loading: false,
-            ai_request_id: 0,
-            binary_mode: false,
-            binary_detector: BinaryDetector::default(),
-            text_decoder: TextDecoder::default(),
-            history: VecDeque::new(),
-            history_index: 0,
-            ai_code_blocks: Vec::new(),
-            ai_code_selection: usize::MAX,
-            ai_clipboard_feedback: None,
-            ai_context: String::new(),
-            ai_scroll_offset: 0,
-            ai_auto_scroll: true,
-            pending_archive: String::new(),
-        }
+        );
+        agente.nombre = "test".to_string();
+        agente
     }
 
     #[test]

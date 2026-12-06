@@ -290,7 +290,6 @@ impl<'a> Renderer<'a> {
             String::new()
         };
 
-        self.current_block_start = Some(self.lines.len());
         self.force_selected_style = self.selected == Some(self.code_block_index);
 
         if self.in_cell {
@@ -302,9 +301,13 @@ impl<'a> Renderer<'a> {
             return;
         }
 
+        // El marcador y el texto pendiente del ítem de lista se vuelcan antes
+        // de abrir el bloque; el rango debe empezar en la línea "┌", no en la
+        // línea previa del ítem.
         self.emit_marker(None);
         self.flush_line();
         self.in_code = true;
+        self.current_block_start = Some(self.lines.len());
 
         let encabezado = if lang.is_empty() {
             "  ┌".to_string()
@@ -806,4 +809,30 @@ fn table_separator(widths: &[usize]) -> String {
     }
 
     linea
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_markdown_with_ranges;
+    use crate::theme::Theme;
+
+    #[test]
+    fn bloque_de_codigo_en_lista_empieza_en_el_borde() {
+        let (text, ranges) =
+            render_markdown_with_ranges("- item\n  ```\n  code\n  ```\n", &Theme::dark(), None);
+
+        assert_eq!(ranges.len(), 1);
+        let inicio = ranges[0].start_line;
+        let linea: String = text.lines[inicio]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+
+        assert!(linea.contains('┌'), "el rango empieza en {linea:?}");
+        assert!(
+            !linea.contains("item"),
+            "el rango incluye el ítem de lista: {linea:?}"
+        );
+    }
 }

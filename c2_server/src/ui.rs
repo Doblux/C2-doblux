@@ -4,7 +4,9 @@ use crate::agente::NO_CODE_SELECTION;
 use crate::app::{App, LayoutRects, StatusKind, VisualCodeBlock};
 use crate::markdown::{CodeBlockRange, render_markdown_with_ranges};
 use crate::theme::Theme;
+use ratatui::buffer::CellWidth;
 use ratatui::{prelude::*, widgets::*};
+use std::collections::VecDeque;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PUNTO DE ENTRADA
@@ -538,10 +540,7 @@ pub(crate) fn compute_ai_max_scroll_with_feedback(
 pub(crate) fn total_ai_visual_lines(text: &Text, inner_width: usize) -> u16 {
     text.lines
         .iter()
-        .map(|linea| {
-            let contenido: String = linea.spans.iter().map(|s| s.content.as_ref()).collect();
-            visual_height(&contenido, inner_width)
-        })
+        .map(|linea| visual_height(linea, inner_width))
         .fold(0u16, |acc, h| acc.saturating_add(h))
 }
 
@@ -550,15 +549,89 @@ pub(crate) fn total_ai_visual_lines(text: &Text, inner_width: usize) -> u16 {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Calcula cuántas filas visuales ocupa una línea lógica tras el wrap.
-fn visual_height(line: &str, width: usize) -> u16 {
+///
+/// Replica el conteo de `WordWrapper` de ratatui con `trim: true`: usa el
+/// ancho de celda de cada grapheme, descarta los espacios iniciales y corta
+/// por palabras (partiendo las palabras más largas que el ancho).
+fn visual_height(line: &Line, width: usize) -> u16 {
     if width == 0 {
         return 1;
     }
-    let len = line.chars().count();
-    if len == 0 {
-        return 1;
+
+    let mut rows: u16 = 0;
+    let mut line_width = 0usize;
+    let mut line_has_content = false;
+    let mut word_width = 0usize;
+    let mut word_has_content = false;
+    let mut whitespace_width = 0usize;
+    let mut pending_whitespace: VecDeque<usize> = VecDeque::new();
+    let mut non_whitespace_previous = false;
+
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let is_whitespace = grapheme.is_whitespace();
+        let symbol_width = usize::from(grapheme.symbol.cell_width());
+
+        if symbol_width > width {
+            continue;
+        }
+
+        let word_found = non_whitespace_previous && is_whitespace;
+        let trimmed_overflow = !line_has_content && word_width + symbol_width > width;
+        let whitespace_overflow = !line_has_content && whitespace_width + symbol_width > width;
+
+        if word_found || trimmed_overflow || whitespace_overflow {
+            if line_has_content {
+                line_width += whitespace_width;
+            }
+            if word_has_content {
+                line_width += word_width;
+                line_has_content = true;
+            }
+            whitespace_width = 0;
+            pending_whitespace.clear();
+            word_width = 0;
+            word_has_content = false;
+        }
+
+        let line_full = line_width >= width;
+        let pending_word_overflow =
+            symbol_width > 0 && line_width + whitespace_width + word_width >= width;
+
+        if line_full || pending_word_overflow {
+            let mut remaining_width = width.saturating_sub(line_width);
+            rows = rows.saturating_add(1);
+            line_width = 0;
+            line_has_content = false;
+
+            while let Some(&ws_width) = pending_whitespace.front() {
+                if ws_width > remaining_width {
+                    break;
+                }
+                whitespace_width -= ws_width;
+                remaining_width -= ws_width;
+                pending_whitespace.pop_front();
+            }
+
+            if is_whitespace && pending_whitespace.is_empty() {
+                continue;
+            }
+        }
+
+        if is_whitespace {
+            whitespace_width += symbol_width;
+            pending_whitespace.push_back(symbol_width);
+        } else {
+            word_width += symbol_width;
+            word_has_content = true;
+        }
+
+        non_whitespace_previous = !is_whitespace;
     }
-    len.div_ceil(width) as u16
+
+    if line_has_content || word_has_content || !pending_whitespace.is_empty() {
+        rows = rows.saturating_add(1);
+    }
+    if rows == 0 { 1 } else { rows }
 }
 
 /// Filas que ocupa el feedback de clipboard al principio del panel IA,
@@ -567,7 +640,7 @@ fn clipboard_feedback_rows(feedback: Option<&str>, inner_width: usize) -> u16 {
     match feedback {
         None => 0,
         Some(_) if inner_width == 0 => 0,
-        Some(texto) => visual_height(texto, inner_width).saturating_add(1),
+        Some(texto) => visual_height(&Line::from(texto), inner_width).saturating_add(1),
     }
 }
 
@@ -587,8 +660,7 @@ fn logical_to_visual(
 
     for linea in &text.lines {
         visual_starts.push(acumulado);
-        let contenido: String = linea.spans.iter().map(|s| s.content.as_ref()).collect();
-        acumulado = acumulado.saturating_add(visual_height(&contenido, inner_width));
+        acumulado = acumulado.saturating_add(visual_height(linea, inner_width));
     }
     visual_starts.push(acumulado); // centinela final
 
@@ -1038,5 +1110,63 @@ mod tests {
         // inner_height = 4 - 2 = 2; 5 - 2 = 3.
         let rect = Rect::new(0, 0, 22, 4);
         assert_eq!(compute_ai_max_scroll_with_feedback(&text, rect, 20, 2), 3);
+    }
+
+    /// Renderiza una línea seguida de un centinela y devuelve la fila en la
+    /// que cae el centinela, es decir, las filas que ocupó la línea.
+    fn rendered_visual_height(linea: &str, width: u16) -> u16 {
+        const HEIGHT: u16 = 64;
+        let text = Text::from(vec![Line::from(linea), Line::from("ZZ")]);
+        let backend = ratatui::backend::TestBackend::new(width, HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new(text).wrap(Wrap { trim: true }),
+                    Rect::new(0, 0, width, HEIGHT),
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        (0..HEIGHT)
+            .find(|&y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .contains("ZZ")
+            })
+            .expect("el centinela debe quedar visible")
+    }
+
+    #[test]
+    fn visual_height_coincide_con_el_wrap_de_ratatui() {
+        let casos = [
+            ("", 10),
+            ("    abcdefg", 10),
+            ("中文中文中文", 10),
+            ("aaaa bbbbbbbbbbb", 10),
+            ("  │ code line", 10),
+            ("1234567890", 10),
+            ("12345678901", 10),
+            ("a b c d e f", 5),
+            ("  con   espacios   internos  ", 8),
+            ("┌──────────", 5),
+        ];
+
+        for (linea, ancho) in casos {
+            let calculado = visual_height(&Line::from(linea), ancho as usize);
+            let renderizado = rendered_visual_height(linea, ancho);
+            assert_eq!(
+                calculado, renderizado,
+                "filas distintas para {linea:?} con ancho {ancho}"
+            );
+        }
+
+        // Casos que el cálculo viejo resolvía mal.
+        assert_eq!(visual_height(&Line::from("中文中文中文"), 10), 2);
+        assert_eq!(visual_height(&Line::from("aaaa bbbbbbbbbbb"), 10), 3);
+        assert_eq!(visual_height(&Line::from("  │ code line"), 10), 2);
     }
 }

@@ -193,13 +193,21 @@ pub async fn listen(
             let write_reason = match writer_reason {
                 Some(r) => r,
                 None => {
-                    match tokio::time::timeout(Duration::from_millis(500), writer_task).await {
+                    let wait =
+                        tokio::time::timeout(Duration::from_millis(500), &mut writer_task).await;
+                    match wait {
                         Ok(Ok(r)) => r,
                         Ok(Err(e)) => {
                             crate::log::error(format_args!("[conn] {id} writer panic: {e}"));
                             CloseReason::WriteError
                         }
-                        Err(_) => CloseReason::WriteError, // timeout: algo se trabó
+                        Err(_) => {
+                            // Dropear el JoinHandle dejaría la tarea detached y
+                            // con el socket a medio cerrar; abortarla libera el
+                            // writer y el fd.
+                            writer_task.abort();
+                            CloseReason::WriteError
+                        }
                     }
                 }
             };

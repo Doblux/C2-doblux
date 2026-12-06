@@ -1,10 +1,9 @@
 // src/app.rs
 
-use crate::agente::{Agente, BinaryDetector};
+use crate::agente::Agente;
 use crate::conn::ConnId;
 use crate::theme::Theme;
 use ratatui::layout::Rect;
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -216,33 +215,9 @@ impl App {
         addr: SocketAddr,
         tx_out: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) {
-        let nuevo_agente = Agente {
-            id,
-            ip: addr.to_string(),
-            nombre: format!("Agente-{}", addr),
-            backup_nombre: None,
-            tx_out,
-            terminal_input: String::new(),
-            cursor_pos: 0,
-            terminal_output: String::from("[*] Conexión establecida con éxito.\n"),
-            scroll_offset: 0,
-            auto_scroll: true,
-            ai_response: String::new(),
-            ai_loading: false,
-            ai_request_id: 0,
-            binary_mode: false,
-            binary_detector: BinaryDetector::default(),
-            text_decoder: crate::agente::TextDecoder::default(),
-            history: VecDeque::new(),
-            history_index: 0,
-            ai_code_blocks: Vec::new(),
-            ai_code_selection: usize::MAX,
-            ai_clipboard_feedback: None,
-            ai_context: String::new(),
-            ai_scroll_offset: 0,
-            ai_auto_scroll: true,
-            pending_archive: String::new(),
-        };
+        let mut nuevo_agente = Agente::new(id, addr.to_string(), tx_out);
+        nuevo_agente.nombre = format!("Agente-{addr}");
+        nuevo_agente.terminal_output = String::from("[*] Conexión establecida con éxito.\n");
         self.agentes.push(nuevo_agente);
     }
 
