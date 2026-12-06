@@ -28,8 +28,17 @@ pub struct LayoutRects {
     pub ai_code_layout: Vec<VisualCodeBlock>,
     /// Offset de feedback que se usó al calcular ai_code_layout en este frame.
     /// Es 2 cuando hay ai_clipboard_feedback visible, 0 si no.
-    /// events.rs lo usa para compensar el hit-test.
+    /// `hit_test_code_block` lo usa para compensar las filas fijas.
     pub ai_feedback_offset: u16,
+    /// Scroll que realmente se aplicó al panel IA en este frame. Puede ser el
+    /// máximo (auto-scroll) o el offset manual clampeado. No usar el offset
+    /// crudo del agente para el hit-test: el render puede haberlo recortado.
+    pub ai_rendered_scroll: u16,
+    /// Máximo scroll real del panel IA en este frame.
+    pub ai_max_scroll: u16,
+    /// Lo mismo para el panel de terminal.
+    pub terminal_rendered_scroll: u16,
+    pub terminal_max_scroll: u16,
 }
 
 impl LayoutRects {
@@ -39,18 +48,11 @@ impl LayoutRects {
     /// **absolutas dentro del contenido** (0 = primera línea del markdown,
     /// independientemente del scroll y del feedback de clipboard).
     ///
-    /// Para convertir la fila de pantalla a fila de contenido necesitamos:
-    ///   fila_contenido = (row - inner_y) + ai_scroll_offset - ai_feedback_offset
-    ///
-    /// `ai_scroll_offset` y `ai_feedback_offset` los recibe el caller desde
-    /// el Agente y el LayoutRects respectivamente.
-    pub fn hit_test_code_block(
-        &self,
-        col: u16,
-        row: u16,
-        ai_scroll_offset: u16,
-        ai_feedback_offset: u16,
-    ) -> Option<usize> {
+    /// Para convertir la fila de pantalla a fila de contenido usamos el scroll
+    /// que **realmente aplicó el render** (`ai_rendered_scroll`), no el offset
+    /// crudo del agente: con auto-scroll o con un offset fuera de rango, el
+    /// Paragraph clampea y el hit-test debe usar el mismo valor.
+    pub fn hit_test_code_block(&self, col: u16, row: u16) -> Option<usize> {
         let rect = self.ai_panel_rect?;
 
         let inner_x = rect.x.saturating_add(1);
@@ -68,16 +70,20 @@ impl LayoutRects {
         // Fila relativa a la esquina superior del interior del panel.
         let screen_row = row - inner_y;
 
-        // Si la fila cae dentro del bloque de feedback (siempre al principio),
-        // no hay bloque de código ahí.
-        if ai_feedback_offset > 0 && screen_row < ai_feedback_offset {
+        // Primero sumamos el scroll (el Paragraph desplaza el cuerpo completo,
+        // incluido el feedback) y recién después descontamos las filas de
+        // feedback. Al revés se rompe cuando el scroll supera el offset: el
+        // feedback ya está fuera de pantalla y no hay que seguir restándolo.
+        let paragraph_row = screen_row.saturating_add(self.ai_rendered_scroll);
+
+        // Si la fila visible cae dentro del bloque de feedback (siempre al
+        // principio del cuerpo), no hay bloque de código ahí.
+        if paragraph_row < self.ai_feedback_offset {
             return None;
         }
 
-        // Fila dentro del contenido markdown (descontamos feedback y sumamos scroll).
-        let content_row = screen_row
-            .saturating_sub(ai_feedback_offset)
-            .saturating_add(ai_scroll_offset);
+        // Fila dentro del contenido markdown.
+        let content_row = paragraph_row - self.ai_feedback_offset;
 
         self.ai_code_layout
             .iter()
@@ -103,6 +109,18 @@ pub struct StatusMessage {
     pub kind: StatusKind,
     pub text: String,
     pub expires_at: Option<Instant>,
+}
+
+/// Datos capturados al iniciar un análisis. El `request_id` permite descartar
+/// respuestas viejas si el usuario lanza otro análisis más adelante.
+#[derive(Debug, Clone)]
+pub struct AiAnalysisRequest {
+    pub id: ConnId,
+    pub request_id: u64,
+    pub ip: String,
+    pub nombre: String,
+    pub terminal_output: String,
+    pub ai_context: String,
 }
 
 // ─── App ─────────────────────────────────────────────────────────────────────
@@ -211,8 +229,10 @@ impl App {
             auto_scroll: true,
             ai_response: String::new(),
             ai_loading: false,
+            ai_request_id: 0,
             binary_mode: false,
             binary_detector: BinaryDetector::default(),
+            text_decoder: crate::agente::TextDecoder::default(),
             history: VecDeque::new(),
             history_index: 0,
             ai_code_blocks: Vec::new(),
@@ -257,9 +277,32 @@ impl App {
         }
     }
 
-    pub fn apply_ai_response(&mut self, id: ConnId, text: String) {
+    /// Inicia un análisis si hay agente y no hay otro en curso. Devuelve los
+    /// datos necesarios para lanzar la petición, con un `request_id` nuevo.
+    pub fn begin_ai_analysis(&mut self) -> Option<AiAnalysisRequest> {
+        let agente = self.current_agent_mut()?;
+        if agente.ai_loading {
+            return None;
+        }
+
+        agente.ai_request_id = agente.ai_request_id.wrapping_add(1);
+        agente.ai_loading = true;
+        agente.ai_response = String::from("Analizando...");
+        agente.clear_clipboard_feedback();
+
+        Some(AiAnalysisRequest {
+            id: agente.id,
+            request_id: agente.ai_request_id,
+            ip: agente.ip.clone(),
+            nombre: agente.nombre.clone(),
+            terminal_output: agente.terminal_output.clone(),
+            ai_context: agente.ai_context.clone(),
+        })
+    }
+
+    pub fn apply_ai_response(&mut self, id: ConnId, request_id: u64, text: String) {
         match self.agentes.iter_mut().find(|a| a.id == id) {
-            Some(agente) => {
+            Some(agente) if agente.ai_request_id == request_id => {
                 if let Some(ctx) =
                     extract_section(&text, "<<<CONTEXT_UPDATE>>>", "<<<END_CONTEXT>>>")
                 {
@@ -274,9 +317,16 @@ impl App {
                 agente.ai_clipboard_feedback = None;
                 agente.ai_response = display;
                 agente.ai_loading = false;
-                // Nueva respuesta: volvemos al principio del panel IA.
+                // La respuesta nueva se muestra desde el final (auto-scroll),
+                // donde quedan los vectores; el usuario puede subir con la rueda.
                 agente.ai_scroll_offset = 0;
                 agente.ai_auto_scroll = true;
+            }
+            Some(agente) => {
+                crate::log::warn(format_args!(
+                    "[IA] respuesta obsoleta para {id}: request {request_id}, actual {}",
+                    agente.ai_request_id
+                ));
             }
             None => {
                 crate::log::warn(format_args!(
@@ -290,18 +340,24 @@ impl App {
         }
     }
 
-    pub fn apply_ai_error(&mut self, id: ConnId, err: String) {
+    pub fn apply_ai_error(&mut self, id: ConnId, request_id: u64, err: String) {
         match self.agentes.iter_mut().find(|a| a.id == id) {
-            Some(agente) => {
+            Some(agente) if agente.ai_request_id == request_id => {
                 agente.ai_code_blocks.clear();
                 agente.ai_code_selection = usize::MAX;
                 agente.ai_clipboard_feedback = None;
                 agente.ai_response = format!("[Error IA] {err}");
                 agente.ai_loading = false;
                 // Mantenemos ai_context para no perder lo acumulado.
-                // Volvemos arriba para que el error sea visible.
+                // Mostramos el error desde el principio.
                 agente.ai_scroll_offset = 0;
                 agente.ai_auto_scroll = true;
+            }
+            Some(agente) => {
+                crate::log::warn(format_args!(
+                    "[IA] error obsoleto para {id}: request {request_id}, actual {}",
+                    agente.ai_request_id
+                ));
             }
             None => {
                 crate::log::error(format_args!(
@@ -407,8 +463,72 @@ fn selection_after_remove(selected: usize, removed: usize, new_len: usize) -> us
 
 #[cfg(test)]
 mod tests {
-    use super::{App, StatusKind, selection_after_remove};
+    use super::{App, LayoutRects, StatusKind, VisualCodeBlock, selection_after_remove};
+    use crate::conn::ConnId;
+    use ratatui::layout::Rect;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn hit_test_usa_el_scroll_que_aplico_el_render() {
+        let mut layout = LayoutRects {
+            ai_panel_rect: Some(Rect::new(0, 0, 20, 10)),
+            ai_code_layout: vec![VisualCodeBlock {
+                index: 0,
+                start_row: 5,
+                end_row: 7,
+            }],
+            ai_rendered_scroll: 5,
+            ..LayoutRects::default()
+        };
+
+        // inner_y = 1: screen_row 0 -> content_row 5; 1 -> 6; 2 -> 7.
+        assert_eq!(layout.hit_test_code_block(2, 1), Some(0));
+        assert_eq!(layout.hit_test_code_block(2, 2), Some(0));
+        assert_eq!(layout.hit_test_code_block(2, 3), None);
+
+        // Con feedback de 2 filas, el contenido empieza en screen_row 2.
+        layout.ai_feedback_offset = 2;
+        assert_eq!(layout.hit_test_code_block(2, 3), Some(0));
+        assert_eq!(layout.hit_test_code_block(2, 2), None);
+
+        // Con scroll 5 el feedback ya quedó fuera de pantalla: la primera fila
+        // visible es la fila 3 del markdown, no la 5 (bug anterior).
+        assert_eq!(layout.hit_test_code_block(2, 1), None);
+
+        // Un scroll menor que el feedback todavía muestra feedback arriba.
+        layout.ai_rendered_scroll = 1;
+        assert_eq!(layout.hit_test_code_block(2, 1), None);
+    }
+
+    #[test]
+    fn analysis_bloquea_duplicados_y_descarta_respuestas_viejas() {
+        let mut app = App::new(0);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        app.add_agent(ConnId::test(1), "127.0.0.1:1".parse().unwrap(), tx);
+
+        let first = app.begin_ai_analysis().expect("debe iniciar el primero");
+        assert_eq!(first.request_id, 1);
+        assert!(app.begin_ai_analysis().is_none(), "no debe duplicar");
+
+        app.apply_ai_response(first.id, 0, "respuesta vieja".into());
+        assert!(app.agentes[0].ai_loading);
+        assert_eq!(app.agentes[0].ai_response, "Analizando...");
+
+        app.apply_ai_response(first.id, first.request_id, "respuesta nueva".into());
+        assert!(!app.agentes[0].ai_loading);
+        assert_eq!(app.agentes[0].ai_response, "respuesta nueva");
+
+        let second = app.begin_ai_analysis().expect("debe permitir reintentar");
+        assert_eq!(second.request_id, 2);
+
+        app.apply_ai_error(second.id, first.request_id, "error viejo".into());
+        assert!(app.agentes[0].ai_loading);
+        assert_eq!(app.agentes[0].ai_response, "Analizando...");
+
+        app.apply_ai_error(second.id, second.request_id, "error nuevo".into());
+        assert!(!app.agentes[0].ai_loading);
+        assert_eq!(app.agentes[0].ai_response, "[Error IA] error nuevo");
+    }
 
     #[test]
     fn seleccion_se_ajusta_al_eliminar_anterior() {

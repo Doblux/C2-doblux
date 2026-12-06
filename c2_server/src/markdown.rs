@@ -738,10 +738,10 @@ impl<'a> Renderer<'a> {
             return;
         }
         // No duplicamos líneas en blanco
-        if let Some(ultima) = self.lines.last() {
-            if ultima.spans.is_empty() {
-                return;
-            }
+        if let Some(ultima) = self.lines.last()
+            && ultima.spans.is_empty()
+        {
+            return;
         }
         self.lines.push(Line::default());
     }

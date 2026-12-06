@@ -3,8 +3,16 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub enum AiEvent {
-    Response { id: ConnId, text: String },
-    Error { id: ConnId, err: String },
+    Response {
+        id: ConnId,
+        request_id: u64,
+        text: String,
+    },
+    Error {
+        id: ConnId,
+        request_id: u64,
+        err: String,
+    },
 }
 
 pub struct AiAgent {
@@ -96,10 +104,12 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
         Ok(Self::new(api_key, base_url, model))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn request_analysis(
         &self,
         tx: mpsc::Sender<AiEvent>,
         id: ConnId,
+        request_id: u64,
         ip: String,
         nombre: String,
         terminal_output: &str,
@@ -148,20 +158,30 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
                 "temperature": 0.3,
             });
 
-            let send_fut = client
+            // El timeout cubre conexión, headers y lectura completa del body.
+            // Antes solo cubría `.send()`, así que un body colgado dejaba
+            // `ai_loading` en true para siempre.
+            let request = client
                 .post(&url)
                 .header("Authorization", format!("Bearer {api_key}"))
                 .header("Content-Type", "application/json")
-                .json(&payload)
-                .send();
+                .json(&payload);
 
-            let response = match tokio::time::timeout(timeout, send_fut).await {
-                Ok(Ok(resp)) => resp,
+            let (status, body) = match tokio::time::timeout(timeout, async {
+                let response = request.send().await?;
+                let status = response.status();
+                let body = response.text().await?;
+                Ok::<_, reqwest::Error>((status, body))
+            })
+            .await
+            {
+                Ok(Ok(result)) => result,
                 Ok(Err(e)) => {
                     let _ = tx
                         .send(AiEvent::Error {
                             id,
-                            err: format!("Error de red: {e}"),
+                            request_id,
+                            err: format!("Error de red o lectura: {e}"),
                         })
                         .await;
                     return;
@@ -170,21 +190,8 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
                     let _ = tx
                         .send(AiEvent::Error {
                             id,
+                            request_id,
                             err: format!("Timeout tras {}s", timeout.as_secs()),
-                        })
-                        .await;
-                    return;
-                }
-            };
-
-            let status = response.status();
-            let body = match response.text().await {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = tx
-                        .send(AiEvent::Error {
-                            id,
-                            err: format!("Error leyendo respuesta: {e}"),
                         })
                         .await;
                     return;
@@ -194,18 +201,31 @@ peligrosos (docker, lxd, disk), archivos de config escribibles.",
             if !status.is_success() {
                 let msg = extract_api_error(&body)
                     .unwrap_or_else(|| format!("HTTP {}: {}", status.as_u16(), body));
-                let _ = tx.send(AiEvent::Error { id, err: msg }).await;
+                let _ = tx
+                    .send(AiEvent::Error {
+                        id,
+                        request_id,
+                        err: msg,
+                    })
+                    .await;
                 return;
             }
 
             match extract_openai_text(&body) {
                 Some(text) => {
-                    let _ = tx.send(AiEvent::Response { id, text }).await;
+                    let _ = tx
+                        .send(AiEvent::Response {
+                            id,
+                            request_id,
+                            text,
+                        })
+                        .await;
                 }
                 None => {
                     let _ = tx
                         .send(AiEvent::Error {
                             id,
+                            request_id,
                             err: "La respuesta no contenía texto útil".into(),
                         })
                         .await;
@@ -245,4 +265,79 @@ fn extract_api_error(body: &str) -> Option<String> {
     v.get("message")
         .and_then(|m| m.as_str())
         .map(|s| s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn extrae_texto_y_error_del_formato_openai() {
+        let body = r#"{"choices":[{"message":{"content":"  hola  "}}]}"#;
+        assert_eq!(extract_openai_text(body).as_deref(), Some("hola"));
+
+        let err = r#"{"error":{"message":"API caída"}}"#;
+        assert_eq!(extract_api_error(err).as_deref(), Some("API caída"));
+    }
+
+    #[tokio::test]
+    async fn timeout_cubre_lectura_del_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            // Manda headers y un body incompleto, después se cuelga. Así el
+            // timeout tiene que cubrir `response.text()`, no solo `.send()`.
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      Content-Type: application/json\r\n\
+                      Content-Length: 1000\r\n\
+                      \r\n\
+                      {\"choices\":[",
+                )
+                .await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let mut agent = AiAgent::new("key", format!("http://{addr}"), "model");
+        agent.request_timeout = Duration::from_millis(100);
+
+        let (tx, mut rx) = mpsc::channel(4);
+        agent.request_analysis(
+            tx,
+            ConnId::test(1),
+            42,
+            "127.0.0.1".into(),
+            "agente".into(),
+            "salida",
+            "",
+        );
+
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("la petición debe resolver por timeout")
+            .expect("debe llegar un evento");
+
+        match event {
+            AiEvent::Error {
+                id,
+                request_id,
+                err,
+            } => {
+                assert_eq!(id, ConnId::test(1));
+                assert_eq!(request_id, 42);
+                assert!(err.contains("Timeout"), "error inesperado: {err}");
+            }
+            AiEvent::Response { .. } => panic!("no debía haber respuesta"),
+        }
+
+        server.abort();
+    }
 }

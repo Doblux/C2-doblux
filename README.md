@@ -27,12 +27,18 @@ Servidor **Command and Control (C2)** ligero basado en terminal (TUI) escrito en
 ## Requisitos e Instalación
 
 ### Prerrequisitos
-* **Rust** (edición 2021 o superior, `cargo`)
+* **Rust** (edición 2024 o superior, `cargo`)
 * Una terminal con soporte Unicode y mouse capture
 
 ### Compilación
 
 ```bash
-git clone [https://github.com/Doblux/C2-doblux.git](https://github.com/Doblux/C2-doblux.git)
+git clone https://github.com/Doblux/C2-doblux.git
 cd C2-doblux
 cargo build --release
+```
+
+### Variables de entorno
+
+* `C2_IDLE_TIMEOUT_SECS`: segundos sin actividad (lectura o escritura) antes de cerrar una conexión. `0`, `off` o `none` lo deshabilitan; por defecto 1800 (30 minutos).
+* `AI_API_KEY` (o `OPENAI_API_KEY`), `AI_BASE_URL`, `AI_MODEL`: configuración del asistente de IA.

@@ -138,7 +138,7 @@ fn draw_terminal_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut Layout
 
     layout.output_rect = Some(output_area);
 
-    draw_terminal_output(f, app, output_area, theme);
+    draw_terminal_output(f, app, output_area, theme, layout);
     draw_input_row(f, app, input_area, input_inner_width, layout, theme);
 }
 
@@ -158,20 +158,35 @@ fn draw_banner(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_terminal_output(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
+fn draw_terminal_output(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    theme: &Theme,
+    layout: &mut LayoutRects,
+) {
     let agente = match app.current_agent() {
         Some(a) => a,
         None => {
+            layout.terminal_max_scroll = 0;
+            layout.terminal_rendered_scroll = 0;
             draw_banner(f, app, area);
             return;
         }
     };
 
+    // El Paragraph no hace wrap horizontal: cada línea lógica ocupa una fila.
+    // compute_max_scroll usa el mismo modelo para que el auto-scroll no se pase
+    // del final y para que el hit-test de la rueda sea consistente.
+    let max_scroll = compute_max_scroll(&agente.terminal_output, area);
     let display_scroll = if agente.auto_scroll {
-        compute_max_scroll(&agente.terminal_output, area)
+        max_scroll
     } else {
-        agente.scroll_offset
+        agente.scroll_offset.min(max_scroll)
     };
+
+    layout.terminal_max_scroll = max_scroll;
+    layout.terminal_rendered_scroll = display_scroll;
 
     let lines: Vec<Line> = agente
         .terminal_output
@@ -264,6 +279,8 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
             layout.ai_panel_rect = None;
             layout.ai_code_layout = Vec::new();
             layout.ai_feedback_offset = 0;
+            layout.ai_max_scroll = 0;
+            layout.ai_rendered_scroll = 0;
             let bloque = Block::bordered()
                 .border_style(theme.border)
                 .title(Span::styled(" IA ", theme.title));
@@ -300,6 +317,8 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
     if cargando {
         layout.ai_code_layout = Vec::new();
         layout.ai_feedback_offset = 0;
+        layout.ai_max_scroll = 0;
+        layout.ai_rendered_scroll = 0;
         let preview = if agente.ai_response.is_empty() {
             String::new()
         } else {
@@ -322,6 +341,8 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
     if agente.ai_response.is_empty() {
         layout.ai_code_layout = Vec::new();
         layout.ai_feedback_offset = 0;
+        layout.ai_max_scroll = 0;
+        layout.ai_rendered_scroll = 0;
         f.render_widget(
             Paragraph::new(format!(
                 " Sin análisis.\n\n Presioná {} → {} para analizar la salida del agente seleccionado.",
@@ -339,6 +360,8 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
     if agente.ai_response.starts_with("[Error IA]") {
         layout.ai_code_layout = Vec::new();
         layout.ai_feedback_offset = 0;
+        layout.ai_max_scroll = 0;
+        layout.ai_rendered_scroll = 0;
         f.render_widget(
             Paragraph::new(agente.ai_response.clone())
                 .block(bloque)
@@ -361,12 +384,17 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
 
     let inner_width = area.width.saturating_sub(2) as usize;
 
-    // Calculamos el scroll: ai_auto_scroll sigue el final del contenido.
-    // El contenido que entra en el Paragraph es: [feedback_lines] + md_text.
-    // Para el cálculo de max_scroll usamos solo md_text porque el feedback
-    // siempre está fijo al principio (encima del markdown); el scroll desplaza
-    // únicamente el bloque markdown.
-    let max_ai_scroll = compute_ai_max_scroll(&md_text, area, inner_width);
+    // El feedback de clipboard ocupa una o más filas (según el ancho) más una
+    // línea en blanco. Hay que contarlas en el máximo; si no, el auto-scroll
+    // deja las últimas líneas del markdown fuera de la pantalla.
+    let feedback_offset =
+        clipboard_feedback_rows(agente.ai_clipboard_feedback.as_deref(), inner_width);
+    // El máximo se calcula sobre el contenido completo (feedback + markdown).
+    // Sumar el offset al resultado de md por separado era incorrecto cuando el
+    // markdown entraba justo en el panel: el auto-scroll bajaba dos filas de
+    // más y dejaba la parte superior oculta sin necesidad.
+    let max_ai_scroll =
+        compute_ai_max_scroll_with_feedback(&md_text, area, inner_width, feedback_offset);
     let display_ai_scroll = if agente.ai_auto_scroll {
         max_ai_scroll
     } else {
@@ -377,17 +405,20 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
     //
     // logical_to_visual produce coordenadas absolutas dentro del contenido
     // markdown (fila 0 = primera línea del md, independiente de scroll y feedback).
-    // hit_test_code_block compensará scroll y feedback en events.rs usando los
-    // valores que guardamos en LayoutRects.
+    // LayoutRects guarda el scroll realmente aplicado para que events.rs haga
+    // el hit-test con las mismas coordenadas que el render.
     let visual_blocks = logical_to_visual(&md_text, &ranges, inner_width);
     layout.ai_code_layout = visual_blocks;
+    layout.ai_feedback_offset = feedback_offset;
+    layout.ai_max_scroll = max_ai_scroll;
+    layout.ai_rendered_scroll = display_ai_scroll;
 
     // ── Feedback de clipboard ─────────────────────────────────────────────
     //
-    // Si hay feedback lo mostramos arriba, antes del markdown, con 2 filas
-    // (texto + línea en blanco). Registramos el offset en LayoutRects para
-    // que hit_test_code_block lo compense correctamente.
-    let (cuerpo, feedback_offset) = if let Some(ref feedback) = agente.ai_clipboard_feedback {
+    // Se muestra arriba, antes del markdown, con el texto (posiblemente
+    // envuelto) y una línea en blanco. El Paragraph es uno solo, así que el
+    // scroll es global; al bajar, el feedback se oculta.
+    let cuerpo = if let Some(ref feedback) = agente.ai_clipboard_feedback {
         let estilo = if feedback.starts_with('✗') {
             theme.error
         } else {
@@ -398,28 +429,11 @@ fn draw_ai_panel(f: &mut Frame, app: &App, area: Rect, layout: &mut LayoutRects)
             Line::from(""),
         ];
         lineas.extend(md_text.lines.clone());
-        (Text::from(lineas), 2u16)
+        Text::from(lineas)
     } else {
-        (md_text, 0u16)
+        md_text
     };
 
-    layout.ai_feedback_offset = feedback_offset;
-
-    // El Paragraph aplica scroll solo sobre el cuerpo completo (feedback + md).
-    // Para que el feedback quede fijo y el scroll afecte solo al md tendríamos
-    // que separar en dos Paragraphs; eso complica mucho el layout sin ganancia
-    // práctica (el feedback desaparece al próximo análisis). La solución simple:
-    // compensamos el scroll para que el feedback nunca salga de pantalla,
-    // aplicando el display_ai_scroll únicamente al bloque md dentro del Paragraph.
-    //
-    // Como el Paragraph es uno solo, aplicamos el scroll global:
-    //   scroll_total = display_ai_scroll
-    // El feedback va en las primeras `feedback_offset` filas visuales.
-    // Con scroll > 0, esas filas se ocultan. Para mantener el feedback visible
-    // lo reproducimos siempre SIN aplicar scroll: lo colocamos ANTES del md
-    // y aplicamos scroll = display_ai_scroll al párrafo entero. Cuando el
-    // usuario scrollea hacia abajo, el feedback desaparece —esto es el
-    // comportamiento esperado en un panel con scroll propio.
     f.render_widget(
         Paragraph::new(cuerpo)
             .block(bloque)
@@ -454,7 +468,7 @@ fn draw_rename_popup(f: &mut Frame, app: &App) {
 
     let ancho_interno = ancho_popup.saturating_sub(2);
     let lineas = if ancho_interno > 0 {
-        (nombre_con_cursor.len() as u16 + ancho_interno - 1) / ancho_interno
+        (nombre_con_cursor.len() as u16).div_ceil(ancho_interno)
     } else {
         1
     };
@@ -482,55 +496,53 @@ fn draw_rename_popup(f: &mut Frame, app: &App) {
 // SCROLL
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Scroll máximo para el panel de terminal (sin wrap).
+/// Scroll máximo para el panel de terminal.
+///
+/// El render no usa `Wrap`: cada línea lógica del buffer ocupa exactamente una
+/// fila visual (las líneas largas se truncan al ancho del panel). Por eso el
+/// máximo se calcula contando líneas lógicas, no dividiendo por el ancho.
 pub(crate) fn compute_max_scroll(text: &str, rect: Rect) -> u16 {
-    let inner_width = rect.width.saturating_sub(2) as usize;
     let inner_height = rect.height.saturating_sub(2);
-
-    if inner_width == 0 {
-        return 0;
-    }
-
-    let total_lines: u16 = text
-        .split('\n')
-        .map(|line| {
-            if line.is_empty() {
-                1u16
-            } else {
-                let n = line.chars().count();
-                u16::try_from((n + inner_width - 1) / inner_width).unwrap_or(u16::MAX / 2)
-            }
-        })
-        .fold(0u16, |acc, l| acc.saturating_add(l));
+    let total_lines = text.split('\n').count();
+    let total_lines = u16::try_from(total_lines).unwrap_or(u16::MAX / 2);
 
     total_lines.saturating_sub(inner_height)
 }
 
-/// Scroll máximo para el panel IA (con Wrap { trim: true }).
+/// Scroll máximo para el panel IA (con `Wrap { trim: true }`).
 ///
 /// Recibe el `Text` ya renderizado (tras `render_markdown_with_ranges`) y el
 /// Rect del panel completo (con bordes). Tiene en cuenta el wrap real de cada
 /// línea lógica usando el mismo `visual_height` que `logical_to_visual`.
 ///
-/// No incluye el feedback de clipboard porque events.rs lo tiene en cuenta
-/// por separado a través de `ai_feedback_offset`.
-pub(crate) fn compute_ai_max_scroll(text: &Text, rect: Rect, inner_width: usize) -> u16 {
+/// `extra_lines` suma filas fijas al principio del contenido, como las que
+/// ocupa el feedback de clipboard.
+pub(crate) fn compute_ai_max_scroll_with_feedback(
+    text: &Text,
+    rect: Rect,
+    inner_width: usize,
+    extra_lines: u16,
+) -> u16 {
     let inner_height = rect.height.saturating_sub(2);
 
     if inner_width == 0 || inner_height == 0 {
         return 0;
     }
 
-    let total_visual: u16 = text
-        .lines
+    total_ai_visual_lines(text, inner_width)
+        .saturating_add(extra_lines)
+        .saturating_sub(inner_height)
+}
+
+/// Filas visuales que ocupa el texto markdown tras el wrap.
+pub(crate) fn total_ai_visual_lines(text: &Text, inner_width: usize) -> u16 {
+    text.lines
         .iter()
         .map(|linea| {
             let contenido: String = linea.spans.iter().map(|s| s.content.as_ref()).collect();
             visual_height(&contenido, inner_width)
         })
-        .fold(0u16, |acc, h| acc.saturating_add(h));
-
-    total_visual.saturating_sub(inner_height)
+        .fold(0u16, |acc, h| acc.saturating_add(h))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -546,15 +558,25 @@ fn visual_height(line: &str, width: usize) -> u16 {
     if len == 0 {
         return 1;
     }
-    ((len + width - 1) / width) as u16
+    len.div_ceil(width) as u16
+}
+
+/// Filas que ocupa el feedback de clipboard al principio del panel IA,
+/// incluyendo la línea en blanco que lo separa del markdown.
+fn clipboard_feedback_rows(feedback: Option<&str>, inner_width: usize) -> u16 {
+    match feedback {
+        None => 0,
+        Some(_) if inner_width == 0 => 0,
+        Some(texto) => visual_height(texto, inner_width).saturating_add(1),
+    }
 }
 
 /// Convierte rangos lógicos (antes del wrap) en rangos visuales (después del wrap).
 ///
 /// Las coordenadas resultantes son **absolutas dentro del contenido markdown**:
 /// fila 0 es la primera línea visual del markdown, independientemente del
-/// scroll y del feedback de clipboard. events.rs compensará ambos valores al
-/// hacer el hit-test.
+/// scroll y del feedback de clipboard. `LayoutRects::hit_test_code_block`
+/// compensa ambos valores al hacer el hit-test.
 fn logical_to_visual(
     text: &Text,
     ranges: &[CodeBlockRange],
@@ -960,4 +982,61 @@ fn style_generic_line(tokens: &[String], theme: &Theme) -> Line<'static> {
         .collect();
 
     Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::text::Text;
+
+    #[test]
+    fn terminal_scroll_cuenta_lineas_logicas_sin_wrap() {
+        // inner_height = 4 - 2 = 2.
+        let rect = Rect::new(0, 0, 10, 4);
+        assert_eq!(compute_max_scroll("a\nb", rect), 0);
+        assert_eq!(compute_max_scroll("a\nb\nc", rect), 1);
+
+        // Una línea larga sigue ocupando una sola fila porque el render no
+        // hace wrap horizontal.
+        assert_eq!(compute_max_scroll("0123456789abcdef\nb", rect), 0);
+    }
+
+    #[test]
+    fn ai_scroll_cuenta_filas_visuales() {
+        let text = Text::from("uno\ndos\ntres");
+        // inner_height = 4 - 2 = 2; total visual = 3.
+        assert_eq!(
+            compute_ai_max_scroll_with_feedback(&text, Rect::new(0, 0, 22, 4), 20, 0),
+            1
+        );
+
+        let largo = Text::from("0123456789");
+        // width 5 => 2 filas; inner_height = 3 - 2 = 1.
+        assert_eq!(
+            compute_ai_max_scroll_with_feedback(&largo, Rect::new(0, 0, 7, 3), 5, 0),
+            1
+        );
+    }
+
+    #[test]
+    fn feedback_de_clipboard_cuenta_filas_visuales() {
+        assert_eq!(clipboard_feedback_rows(None, 20), 0);
+        assert_eq!(clipboard_feedback_rows(Some("ok"), 20), 2);
+        // 10 caracteres en ancho 5 => 2 filas + línea en blanco.
+        assert_eq!(clipboard_feedback_rows(Some("0123456789"), 5), 3);
+    }
+
+    #[test]
+    fn ai_scroll_suma_feedback_sin_pasarse_del_contenido() {
+        let text = Text::from("uno\ndos\ntres");
+
+        // 3 filas de markdown + 2 de feedback = 5; inner_height = 10 - 2 = 8.
+        // Todo entra: no hay scroll posible.
+        let rect = Rect::new(0, 0, 22, 10);
+        assert_eq!(compute_ai_max_scroll_with_feedback(&text, rect, 20, 2), 0);
+
+        // inner_height = 4 - 2 = 2; 5 - 2 = 3.
+        let rect = Rect::new(0, 0, 22, 4);
+        assert_eq!(compute_ai_max_scroll_with_feedback(&text, rect, 20, 2), 3);
+    }
 }

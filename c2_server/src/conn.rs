@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 // ── tipos públicos ──────────────────────────────────────────────────────────
@@ -80,8 +81,9 @@ pub enum ConnEvent {
 ///
 /// # Parámetros
 /// - `max_connections`: máximo de conexiones simultáneas (mínimo efectivo: 1).
-/// - `idle_timeout`: tiempo sin recibir datos antes de cerrar la conexión.
-///   `None` deshabilita el timeout (no recomendado en producción).
+/// - `idle_timeout`: tiempo sin actividad (lectura **o** escritura) antes de
+///   cerrar la conexión. `None` deshabilita el timeout. Las escrituras también
+///   renuevan el plazo para no matar una sesión que el operador está usando.
 pub async fn listen(
     listener: TcpListener,
     tx: mpsc::Sender<ConnEvent>,
@@ -125,8 +127,8 @@ pub async fn listen(
         }
 
         let id = ConnId(next_id.fetch_add(1, Ordering::Relaxed));
-        let (mut reader, mut writer) = socket.into_split();
-        let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(64);
+        let (mut reader, writer) = socket.into_split();
+        let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(64);
 
         if tx
             .send(ConnEvent::Connected { id, peer, tx_out })
@@ -140,56 +142,67 @@ pub async fn listen(
         let stop = CancellationToken::new();
         let stop_w = stop.clone();
 
+        // La actividad de escritura también renueva el idle timeout. El canal
+        // `watch` solo guarda el último instante; al lector le alcanza con
+        // despertarse y recalcular su deadline.
+        let (activity_tx, activity_rx) = watch::channel(Instant::now());
+
         tasks.spawn(async move {
             let _permit = permit;
 
             // ── writer: corre independiente, NO dentro del select! ──────────
             //
-            // Garantía: `write_all` nunca se cancela a mitad.
-            // Entre chunks comprueba si debe parar (el lector ya terminó y la
-            // cola está vacía), para no quedar bloqueado esperando más datos.
-            let writer_task = tokio::spawn(async move {
-                loop {
-                    match rx_out.recv().await {
-                        Some(chunk) => {
-                            if let Err(e) = writer.write_all(&chunk).await {
-                                crate::log::warn(format_args!("[conn] {id} write: {e}"));
-                                let _ = writer.shutdown().await;
-                                return CloseReason::WriteError;
-                            }
-                            // Entre chunks: si el lector ya paró y no hay más
-                            // datos, salimos ordenadamente.
-                            if stop_w.is_cancelled() && rx_out.is_empty() {
-                                break;
-                            }
-                        }
-                        None => {
-                            // tx_out dropeado por la UI: cierre deliberado.
-                            let _ = writer.shutdown().await;
-                            return CloseReason::ClosedByUi;
-                        }
-                    }
-                }
-                let _ = writer.shutdown().await;
-                CloseReason::ClosedByUi
-            });
+            // Garantía: `write_all` nunca se cancela a mitad. La cancelación
+            // solo interrumpe la espera por el próximo chunk; si hay datos en
+            // cola, los drena antes de salir.
+            let mut writer_task =
+                tokio::spawn(writer_loop(writer, id, rx_out, stop_w, activity_tx));
 
-            // ── lector con timeout de inactividad opcional ──────────────────
-            let read_reason = pump(&mut reader, id, &tx_clone, idle_timeout).await;
+            // ── lector y writer en carrera ─────────────────────────────────
+            //
+            // Si el writer termina primero (error de escritura o la UI dropeó
+            // tx_out), cancelamos también al lector. Antes el lector seguía
+            // leyendo hasta EOF o hasta el idle timeout y la conexión quedaba
+            // medio viva aunque ya no hubiera forma de responder.
+            let mut writer_reason = None;
+            let read_reason = tokio::select! {
+                reason = pump(&mut reader, id, &tx_clone, idle_timeout, activity_rx) => reason,
+                result = &mut writer_task => {
+                    let reason = match result {
+                        Ok(r) => r,
+                        Err(e) => {
+                            crate::log::error(format_args!(
+                                "[conn] {id} writer panic: {e}"
+                            ));
+                            CloseReason::WriteError
+                        }
+                    };
+                    writer_reason = Some(reason);
+                    reason
+                }
+            };
 
             // Señalamos al writer que puede terminar en cuanto vacíe la cola.
             stop.cancel();
 
-            // Esperamos al writer con un timeout de cortesía.
-            let write_reason =
-                match tokio::time::timeout(Duration::from_millis(500), writer_task).await {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => {
-                        crate::log::error(format_args!("[conn] {id} writer panic: {e}"));
-                        CloseReason::WriteError
+            // Esperamos al writer con un timeout de cortesía. En el caso
+            // normal (cola vacía) el writer sale inmediatamente al ver el
+            // token cancelado; el timeout solo cubre un `write_all` realmente
+            // bloqueado por un peer que no lee. Si el writer ya terminó (rama
+            // anterior del select), no lo volvemos a esperar.
+            let write_reason = match writer_reason {
+                Some(r) => r,
+                None => {
+                    match tokio::time::timeout(Duration::from_millis(500), writer_task).await {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            crate::log::error(format_args!("[conn] {id} writer panic: {e}"));
+                            CloseReason::WriteError
+                        }
+                        Err(_) => CloseReason::WriteError, // timeout: algo se trabó
                     }
-                    Err(_) => CloseReason::WriteError, // timeout: algo se trabó
-                };
+                }
+            };
 
             // El motivo final: si el lector terminó por razón propia la
             // reportamos; si fue el writer quien disparó primero, lo usamos.
@@ -227,32 +240,56 @@ pub async fn listen(
 
 // ── pump ───────────────────────────────────────────────────────────────────
 
-async fn pump(
-    reader: &mut tokio::net::tcp::OwnedReadHalf,
+async fn pump<R>(
+    reader: &mut R,
     id: ConnId,
     tx: &mpsc::Sender<ConnEvent>,
     idle_timeout: Option<Duration>,
-) -> CloseReason {
+    mut activity: watch::Receiver<Instant>,
+) -> CloseReason
+where
+    R: AsyncRead + Unpin,
+{
     // Buffer reutilizado: una sola asignación por conexión, cero por chunk.
     let mut buf = vec![0u8; 16_384];
+    let mut last_activity = *activity.borrow_and_update();
+    let mut activity_alive = true;
 
     loop {
-        let read_fut = reader.read(&mut buf);
-
         let result = match idle_timeout {
-            Some(timeout) => match tokio::time::timeout(timeout, read_fut).await {
-                Ok(r) => r,
-                Err(_) => {
-                    crate::log::info(format_args!("[conn] {id} idle timeout ({timeout:?})"));
-                    return CloseReason::IdleTimeout;
+            None => reader.read(&mut buf).await,
+            Some(timeout) => {
+                let deadline = last_activity + timeout;
+                let read_fut = reader.read(&mut buf);
+
+                tokio::select! {
+                    result = read_fut => result,
+                    changed = activity.changed(), if activity_alive => {
+                        // Una escritura renovó el plazo. Descartamos el read
+                        // pendiente (es cancel-safe) y recalculamos el deadline
+                        // en la próxima vuelta.
+                        if changed.is_ok() {
+                            last_activity = *activity.borrow_and_update();
+                        } else {
+                            // El writer terminó: seguimos sin renovación externa.
+                            activity_alive = false;
+                        }
+                        continue;
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        crate::log::info(format_args!(
+                            "[conn] {id} idle timeout ({timeout:?})"
+                        ));
+                        return CloseReason::IdleTimeout;
+                    }
                 }
-            },
-            None => read_fut.await,
+            }
         };
 
         match result {
             Ok(0) => return CloseReason::Eof,
             Ok(n) => {
+                last_activity = Instant::now();
                 // Bytes::copy_from_slice sería zero-copy con bytes::Bytes,
                 // pero mantenemos Vec<u8> para no introducir dependencias.
                 let data = buf[..n].to_vec();
@@ -260,11 +297,167 @@ async fn pump(
                     return CloseReason::ChannelClosed;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                last_activity = Instant::now();
+                continue;
+            }
             Err(e) => {
                 crate::log::warn(format_args!("[conn] {id} read: {e}"));
                 return CloseReason::ReadError;
             }
         }
+    }
+}
+
+/// Loop del writer, separado del lector para no cancelar un `write_all` a mitad.
+///
+/// La cancelación despierta la espera por el próximo chunk, pero no una
+/// escritura en curso. Si hay datos en cola al cancelar, se drenan antes de
+/// salir; si la cola está vacía, sale inmediatamente (sin esperar 500 ms).
+async fn writer_loop<W>(
+    mut writer: W,
+    id: ConnId,
+    mut rx_out: mpsc::Receiver<Vec<u8>>,
+    stop: CancellationToken,
+    activity: watch::Sender<Instant>,
+) -> CloseReason
+where
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = stop.cancelled() => match rx_out.try_recv() {
+                Ok(chunk) => chunk,
+                Err(_) => break,
+            },
+            next = rx_out.recv() => match next {
+                Some(chunk) => chunk,
+                None => {
+                    // tx_out dropeado por la UI: cierre deliberado.
+                    let _ = writer.shutdown().await;
+                    return CloseReason::ClosedByUi;
+                }
+            },
+        };
+
+        if let Err(e) = writer.write_all(&chunk).await {
+            crate::log::warn(format_args!("[conn] {id} write: {e}"));
+            let _ = writer.shutdown().await;
+            return CloseReason::WriteError;
+        }
+
+        // Renueva el idle timeout del lector.
+        activity.send_replace(Instant::now());
+    }
+
+    let _ = writer.shutdown().await;
+    CloseReason::ClosedByUi
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn pump_renueva_el_timeout_con_actividad_de_escritura() {
+        let (_client, mut server) = tokio::io::duplex(64);
+        let (tx, _rx) = mpsc::channel(1);
+        let (activity_tx, activity_rx) = watch::channel(Instant::now());
+
+        let handle = tokio::spawn(async move {
+            pump(
+                &mut server,
+                ConnId::test(1),
+                &tx,
+                Some(Duration::from_secs(3)),
+                activity_rx,
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        activity_tx.send_replace(Instant::now());
+        tokio::task::yield_now().await;
+
+        // Pasaron 4s desde el inicio, pero solo 2 desde la última escritura.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(!handle.is_finished(), "el timeout no se renovó");
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(handle.await.unwrap(), CloseReason::IdleTimeout);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pump_expira_por_inactividad() {
+        let (_client, mut server) = tokio::io::duplex(64);
+        let (tx, _rx) = mpsc::channel(1);
+        let (_activity_tx, activity_rx) = watch::channel(Instant::now());
+
+        let handle = tokio::spawn(async move {
+            pump(
+                &mut server,
+                ConnId::test(1),
+                &tx,
+                Some(Duration::from_secs(5)),
+                activity_rx,
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(6)).await;
+
+        assert_eq!(handle.await.unwrap(), CloseReason::IdleTimeout);
+    }
+
+    #[tokio::test]
+    async fn writer_sale_sin_timeout_si_la_cola_esta_vacia() {
+        let (tx, rx) = mpsc::channel(4);
+        let stop = CancellationToken::new();
+        let (activity_tx, _activity_rx) = watch::channel(Instant::now());
+
+        let handle = tokio::spawn(writer_loop(
+            tokio::io::sink(),
+            ConnId::test(1),
+            rx,
+            stop.clone(),
+            activity_tx,
+        ));
+
+        stop.cancel();
+
+        let reason = tokio::time::timeout(Duration::from_millis(100), handle)
+            .await
+            .expect("el writer no debe esperar el timeout de cortesía")
+            .unwrap();
+
+        assert_eq!(reason, CloseReason::ClosedByUi);
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn writer_drena_la_cola_antes_de_salir() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let (tx, rx) = mpsc::channel(4);
+        let stop = CancellationToken::new();
+        let (activity_tx, _activity_rx) = watch::channel(Instant::now());
+
+        tx.send(b"hola".to_vec()).await.unwrap();
+        // Cancelamos antes de que el writer arranque: debe drenar lo que ya
+        // estaba en cola y recién después salir.
+        stop.cancel();
+        drop(tx);
+
+        let reason = tokio::spawn(writer_loop(server, ConnId::test(1), rx, stop, activity_tx))
+            .await
+            .unwrap();
+
+        assert_eq!(reason, CloseReason::ClosedByUi);
+
+        let mut recibido = Vec::new();
+        client.read_to_end(&mut recibido).await.unwrap();
+        assert_eq!(recibido, b"hola");
     }
 }

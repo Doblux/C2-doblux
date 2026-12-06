@@ -321,6 +321,197 @@ fn is_allowed_text_control(byte: u8) -> bool {
     matches!(byte, 0x07 | 0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x1B)
 }
 
+// ── Decodificador de texto con estado ────────────────────────────────────────
+//
+// TCP no respeta límites de UTF-8 ni de ANSI. Convertir cada chunk por separado
+// con `from_utf8_lossy` produce U+FFFD en caracteres partidos y deja escapar
+// restos literales de secuencias ANSI. Este decodificador conserva únicamente
+// los bytes incompletos y el estado del parser entre llamadas.
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DecoderAnsiState {
+    #[default]
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    Csi,
+    Osc,
+    OscEscape,
+    ControlString,
+    ControlStringEscape,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TextDecoder {
+    /// Bytes UTF-8 incompletos al final del chunk anterior.
+    pending: Vec<u8>,
+    /// Estado del parser ANSI, persistente entre chunks.
+    ansi: DecoderAnsiState,
+    /// Largo de la secuencia actual. Evita que un ESC sin terminar silencie
+    /// toda la salida restante.
+    escape_len: u32,
+}
+
+impl TextDecoder {
+    pub(crate) fn reset(&mut self) {
+        self.pending.clear();
+        self.ansi = DecoderAnsiState::Ground;
+        self.escape_len = 0;
+    }
+
+    /// Decodifica `data`, completando secuencias partidas con lo que quedó
+    /// pendiente del chunk anterior. Devuelve texto limpio, sin ANSI ni CR/BS.
+    pub(crate) fn feed(&mut self, data: &[u8]) -> String {
+        if data.is_empty() && self.pending.is_empty() {
+            return String::new();
+        }
+
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.extend_from_slice(data);
+
+        let mut out = String::with_capacity(buf.len());
+        let mut i = 0;
+
+        while i < buf.len() {
+            if self.ansi != DecoderAnsiState::Ground {
+                self.escape_len = self.escape_len.saturating_add(1);
+                if self.escape_len > MAX_ESCAPE_SEQ_BYTES {
+                    // Secuencia absurdamente larga o nunca terminada: la
+                    // damos por abandonada y reprocesamos este byte como texto.
+                    self.ansi = DecoderAnsiState::Ground;
+                    self.escape_len = 0;
+                    continue;
+                }
+            } else {
+                self.escape_len = 0;
+            }
+
+            match self.ansi {
+                DecoderAnsiState::Ground => {
+                    // Procesamos texto hasta el próximo ESC (ASCII, nunca
+                    // aparece dentro de una secuencia UTF-8 multibyte).
+                    let rest = &buf[i..];
+                    let next_escape = rest.iter().position(|&b| b == 0x1b);
+                    let end = next_escape.map_or(buf.len(), |p| i + p);
+
+                    if end > i {
+                        let chunk = &buf[i..end];
+                        match std::str::from_utf8(chunk) {
+                            Ok(texto) => push_decoded_text(&mut out, texto),
+                            Err(e) => {
+                                // `valid_up_to` siempre cae en un límite de
+                                // carácter, así que este prefijo es UTF-8 válido.
+                                let valid = &chunk[..e.valid_up_to()];
+                                // SAFETY: from_utf8 acaba de validar el prefijo.
+                                push_decoded_text(&mut out, unsafe {
+                                    std::str::from_utf8_unchecked(valid)
+                                });
+
+                                let error_len = e.error_len();
+                                if error_len.is_none() && end == buf.len() {
+                                    // Secuencia incompleta al final: la
+                                    // completamos con el próximo chunk.
+                                    self.pending = chunk[e.valid_up_to()..].to_vec();
+                                    self.ansi = DecoderAnsiState::Ground;
+                                    return out;
+                                }
+
+                                out.push('\u{FFFD}');
+                                let skip = error_len.unwrap_or(1).max(1);
+                                i += e.valid_up_to() + skip;
+                                continue;
+                            }
+                        }
+                    }
+
+                    i = end;
+                    if i < buf.len() {
+                        // El byte actual es ESC; el próximo decide el tipo.
+                        self.ansi = DecoderAnsiState::Escape;
+                        i += 1;
+                    }
+                }
+                DecoderAnsiState::Escape => {
+                    let b = buf[i];
+                    i += 1;
+                    self.ansi = match b {
+                        b'[' => DecoderAnsiState::Csi,
+                        b']' => DecoderAnsiState::Osc,
+                        // DCS, SOS, PM y APC: payload hasta ST (ESC \).
+                        b'P' | b'X' | b'^' | b'_' => DecoderAnsiState::ControlString,
+                        0x20..=0x2F => DecoderAnsiState::EscapeIntermediate,
+                        0x30..=0x7E => DecoderAnsiState::Ground,
+                        _ => DecoderAnsiState::Ground,
+                    };
+                }
+                DecoderAnsiState::EscapeIntermediate => {
+                    let b = buf[i];
+                    i += 1;
+                    self.ansi = match b {
+                        0x20..=0x2F => DecoderAnsiState::EscapeIntermediate,
+                        _ => DecoderAnsiState::Ground,
+                    };
+                }
+                DecoderAnsiState::Csi => {
+                    let b = buf[i];
+                    i += 1;
+                    // Byte final de CSI.
+                    if (0x40..=0x7E).contains(&b) {
+                        self.ansi = DecoderAnsiState::Ground;
+                    }
+                }
+                DecoderAnsiState::Osc => {
+                    let b = buf[i];
+                    i += 1;
+                    match b {
+                        0x07 => self.ansi = DecoderAnsiState::Ground,
+                        0x1b => self.ansi = DecoderAnsiState::OscEscape,
+                        _ => {}
+                    }
+                }
+                DecoderAnsiState::OscEscape => {
+                    let b = buf[i];
+                    i += 1;
+                    self.ansi = match b {
+                        b'\\' => DecoderAnsiState::Ground,
+                        0x1b => DecoderAnsiState::OscEscape,
+                        _ => DecoderAnsiState::Osc,
+                    };
+                }
+                DecoderAnsiState::ControlString => {
+                    let b = buf[i];
+                    i += 1;
+                    if b == 0x1b {
+                        self.ansi = DecoderAnsiState::ControlStringEscape;
+                    }
+                }
+                DecoderAnsiState::ControlStringEscape => {
+                    let b = buf[i];
+                    i += 1;
+                    self.ansi = match b {
+                        b'\\' => DecoderAnsiState::Ground,
+                        0x1b => DecoderAnsiState::ControlStringEscape,
+                        _ => DecoderAnsiState::ControlString,
+                    };
+                }
+            }
+        }
+
+        out
+    }
+}
+
+fn push_decoded_text(out: &mut String, texto: &str) {
+    for c in texto.chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\r' | '\u{0008}' => {}
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct Agente {
@@ -338,10 +529,15 @@ pub struct Agente {
     pub auto_scroll: bool,
     pub ai_response: String,
     pub ai_loading: bool,
+    /// Identificador del análisis en curso o del último iniciado. Las
+    /// respuestas con un id distinto se descartan.
+    pub ai_request_id: u64,
     pub binary_mode: bool,
     /// Estado del clasificador binario; evita falsos positivos cuando UTF-8 o
     /// las secuencias ANSI quedan partidos entre dos reads.
     pub(crate) binary_detector: BinaryDetector,
+    /// Decodificador UTF-8/ANSI con estado entre chunks.
+    pub(crate) text_decoder: TextDecoder,
     pub history: VecDeque<String>,
     pub history_index: usize,
     pub ai_code_blocks: Vec<String>,
@@ -497,10 +693,10 @@ impl Agente {
     }
 
     pub fn validate_or_restore_name(&mut self) {
-        if self.nombre.trim().is_empty() {
-            if let Some(respaldo) = &self.backup_nombre {
-                self.nombre = respaldo.clone();
-            }
+        if self.nombre.trim().is_empty()
+            && let Some(respaldo) = &self.backup_nombre
+        {
+            self.nombre = respaldo.clone();
         }
         self.backup_nombre = None;
     }
@@ -615,14 +811,17 @@ impl Agente {
             return Ok(());
         }
 
-        let cmd = self.terminal_input.trim().to_string();
-        if matches!(cmd.as_str(), "clear" | "cls") {
+        // Solo limpiamos si el buffer es exactamente "clear" o "cls". Antes se
+        // hacía trim(), así que entradas como " clear " o "\nclear" se
+        // interceptaban localmente en vez de enviarse al agente remoto.
+        if matches!(self.terminal_input.as_str(), "clear" | "cls") {
+            let cmd = std::mem::take(&mut self.terminal_input);
             self.terminal_output.clear();
             self.scroll_offset = 0;
             self.auto_scroll = true;
             self.binary_mode = false;
             self.binary_detector.reset();
-            self.terminal_input.clear();
+            self.text_decoder.reset();
             self.cursor_pos = 0;
             self.guardar_en_historial(cmd);
             return Ok(());
@@ -653,6 +852,7 @@ impl Agente {
         self.auto_scroll = true;
         self.binary_mode = false;
         self.binary_detector.reset();
+        self.text_decoder.reset();
         Ok(())
     }
 
@@ -681,6 +881,9 @@ impl Agente {
         if self.looks_binary(data) {
             if !self.binary_mode {
                 self.binary_mode = true;
+                // Lo que el decoder tuviera a medias pertenecía al stream de
+                // texto anterior; no debe completarse con bytes binarios.
+                self.text_decoder.reset();
                 self.push_output(
                     "\n[!] <BINARY> Stream binario detectado. Contenido omitido.\n\
                      [!] <BINARY> Si esperabas texto, revisá tu comando (ej: no hagas `cat` de un binario).\n",
@@ -694,7 +897,7 @@ impl Agente {
             self.push_output("\n[!] <FIN BINARIO> Volviendo a salida de texto.\n");
         }
 
-        let texto = Self::bytes_to_terminal_text(data);
+        let texto = self.text_decoder.feed(data);
         if !texto.is_empty() {
             self.push_output(&texto);
         }
@@ -767,53 +970,6 @@ impl Agente {
     /// control no esperados se acumulan en una ventana por agente.
     fn looks_binary(&mut self, data: &[u8]) -> bool {
         self.binary_detector.feed(data)
-    }
-
-    /// Convierte bytes de red a texto limpio para el terminal.
-    ///
-    /// - Usa `from_utf8_lossy`: bytes inválidos → U+FFFD (sin panic).
-    /// - Descarta secuencias ANSI CSI (ESC [) y OSC (ESC ]).
-    /// - Descarta \r y \b (sin semántica en nuestro widget de texto plano).
-    /// - Reemplaza otros caracteres de control por espacio.
-    fn bytes_to_terminal_text(data: &[u8]) -> String {
-        let lossy = String::from_utf8_lossy(data);
-        let mut out = String::with_capacity(lossy.len());
-        let mut chars = lossy.chars().peekable();
-
-        while let Some(c) = chars.next() {
-            match c {
-                '\n' | '\t' => out.push(c),
-                '\r' | '\u{0008}' => {}
-                '\u{1b}' => match chars.peek().copied() {
-                    Some('[') => {
-                        chars.next();
-                        for ch in chars.by_ref() {
-                            if ch.is_ascii_alphabetic() || ch == '~' || ch == '@' || ch == '`' {
-                                break;
-                            }
-                        }
-                    }
-                    Some(']') => {
-                        chars.next();
-                        while let Some(ch) = chars.next() {
-                            if ch == '\u{0007}' {
-                                break;
-                            }
-                            if ch == '\u{1b}' && chars.peek() == Some(&'\\') {
-                                chars.next();
-                                break;
-                            }
-                        }
-                    }
-                    _ => {
-                        chars.next();
-                    }
-                },
-                c if c.is_control() => out.push(' '),
-                c => out.push(c),
-            }
-        }
-        out
     }
 
     fn line_start_at(&self, index: usize) -> usize {
@@ -928,8 +1084,8 @@ pub fn archive_old_output(buffer: &mut String) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ARCHIVE_NOTICE, Agente, BinaryDetector, MAX_OUTPUT_BYTES, archive_old_output,
-        archive_split_index,
+        ARCHIVE_NOTICE, Agente, BinaryDetector, MAX_ESCAPE_SEQ_BYTES, MAX_OUTPUT_BYTES,
+        TextDecoder, archive_old_output, archive_split_index,
     };
     use std::collections::VecDeque;
 
@@ -950,8 +1106,10 @@ mod tests {
             auto_scroll: true,
             ai_response: String::new(),
             ai_loading: false,
+            ai_request_id: 0,
             binary_mode: false,
             binary_detector: BinaryDetector::default(),
+            text_decoder: TextDecoder::default(),
             history: VecDeque::new(),
             history_index: 0,
             ai_code_blocks: Vec::new(),
@@ -1292,6 +1450,13 @@ mod tests {
             agente.append_terminal_output(chunk);
             assert!(!agente.binary_mode, "el chunk {chunk:?} activó binario");
         }
+
+        assert!(
+            agente.terminal_output.contains("ñandú 中文 😀\n"),
+            "el UTF-8 partido no se reconstruyó: {:?}",
+            agente.terminal_output
+        );
+        assert!(!agente.terminal_output.contains('\u{fffd}'));
     }
 
     #[test]
@@ -1304,5 +1469,105 @@ mod tests {
         agente.append_terminal_output(b"texto normal\n");
         assert!(!agente.binary_mode);
         assert!(agente.terminal_output.contains("FIN BINARIO"));
+    }
+
+    #[test]
+    fn decoder_reconstruye_utf8_partido_byte_a_byte() {
+        let mut decoder = TextDecoder::default();
+        let esperado = "ñandú 中文 😀 fin\n";
+        let mut salida = String::new();
+
+        for chunk in esperado.as_bytes().chunks(1) {
+            salida.push_str(&decoder.feed(chunk));
+        }
+
+        assert_eq!(salida, esperado);
+    }
+
+    #[test]
+    fn decoder_descarta_csi_partida_entre_chunks() {
+        let mut decoder = TextDecoder::default();
+        let mut salida = String::new();
+
+        for chunk in [b"hola \x1b[3".as_slice(), b"1mrojo", b"\x1b[", b"0m fin\n"] {
+            salida.push_str(&decoder.feed(chunk));
+        }
+
+        assert_eq!(salida, "hola rojo fin\n");
+    }
+
+    #[test]
+    fn decoder_descarta_osc_partida_entre_chunks() {
+        let mut decoder = TextDecoder::default();
+        let mut salida = String::new();
+
+        for chunk in [b"\x1b]0;titulo\x1b".as_slice(), b"\\ok\n"] {
+            salida.push_str(&decoder.feed(chunk));
+        }
+
+        assert_eq!(salida, "ok\n");
+    }
+
+    #[test]
+    fn decoder_descarta_dcs_y_escapes_intermedios() {
+        let mut decoder = TextDecoder::default();
+        let mut salida = String::new();
+
+        for chunk in [
+            b"a\x1b".as_slice(),
+            b"(B",
+            b"b\x1bP1;2",
+            b"qpayload\x1b",
+            b"\\c\n",
+        ] {
+            salida.push_str(&decoder.feed(chunk));
+        }
+
+        assert_eq!(salida, "abc\n");
+    }
+
+    #[test]
+    fn decoder_abandona_una_secuencia_ansi_interminable() {
+        let mut decoder = TextDecoder::default();
+        let mut salida = decoder.feed(b"\x1b]");
+
+        // OSC sin terminador: pasado el límite, el resto se procesa como texto
+        // en vez de quedar oculto para siempre.
+        let relleno = vec![b'x'; MAX_ESCAPE_SEQ_BYTES as usize + 10];
+        salida.push_str(&decoder.feed(&relleno));
+        salida.push_str(&decoder.feed(b"texto\n"));
+
+        assert!(salida.contains("texto"), "salida: {salida:?}");
+    }
+
+    #[test]
+    fn decoder_reemplaza_utf8_invalido_y_sigue_con_texto() {
+        let mut decoder = TextDecoder::default();
+        let salida = decoder.feed(b"a\xffb\n");
+        assert_eq!(salida, "a\u{fffd}b\n");
+    }
+
+    #[test]
+    fn solo_clear_exacto_limpia_localmente() {
+        let mut agente = test_agente();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        agente.tx_out = tx;
+        agente.push_output("salida previa\n");
+
+        agente.terminal_input = " clear ".to_string();
+        agente.cursor_pos = agente.terminal_input.len();
+        agente.send_command().unwrap();
+
+        // No debe limpiar el buffer local y sí debe enviar los bytes exactos.
+        assert!(agente.terminal_output.contains("salida previa"));
+        assert!(agente.terminal_output.contains("[>]  clear"));
+        let enviado = rx.try_recv().unwrap();
+        assert_eq!(enviado, b" clear \n");
+
+        agente.terminal_input = "clear".to_string();
+        agente.cursor_pos = 5;
+        agente.send_command().unwrap();
+        assert!(agente.terminal_output.is_empty());
+        assert!(rx.try_recv().is_err());
     }
 }
