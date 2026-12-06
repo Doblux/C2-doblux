@@ -22,6 +22,15 @@ const ARCHIVE_NOTICE: &str = "[!] [SISTEMA] Buffer de 100 KB alcanzado.\n\
                               [!] [SISTEMA] Output anterior guardado en disco.\n\
                               [!] [SISTEMA] Pantalla limpiada.\n\n";
 
+/// Marcador de fin de comando emitido por c2_client. El cliente lo escribe
+/// como `\n__C2_CMD_END__:<code>\n`; el parser tolera que el `\n` inicial
+/// haya quedado en un chunk anterior.
+const CMD_END_MARKER: &[u8] = b"__C2_CMD_END__:";
+
+/// Un exit code nunca es tan largo. Si no aparece `\n` después de esto, el
+/// texto no era un marcador y se muestra en vez de retenerlo para siempre.
+const MAX_CMD_CODE_LEN: usize = 16;
+
 // ── Detección de salida binaria ───────────────────────────────────────────────
 //
 // El detector es incremental: los reads de TCP no respetan límites de UTF-8 ni
@@ -512,6 +521,15 @@ fn push_decoded_text(out: &mut String, texto: &str) {
     }
 }
 
+/// Largo del sufijo de `data` que todavía podría completarse como marcador.
+fn marker_prefix_suffix_len(data: &[u8]) -> usize {
+    let max = CMD_END_MARKER.len().min(data.len());
+    (1..=max)
+        .rev()
+        .find(|&len| data.ends_with(&CMD_END_MARKER[..len]))
+        .unwrap_or(0)
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct Agente {
@@ -523,6 +541,10 @@ pub struct Agente {
     pub nombre: String,
     pub backup_nombre: Option<String>,
     pub terminal_output: String,
+    /// True entre el envío de un comando y la llegada de su marcador de fin.
+    pub waiting_output: bool,
+    /// Sufijo retenido que puede ser el inicio de `CMD_END_MARKER`.
+    pub(crate) marker_buf: Vec<u8>,
     pub terminal_input: String,
     pub cursor_pos: usize,
     pub scroll_offset: u16,
@@ -571,6 +593,8 @@ impl Agente {
             nombre: String::new(),
             backup_nombre: None,
             terminal_output: String::new(),
+            waiting_output: false,
+            marker_buf: Vec::new(),
             terminal_input: String::new(),
             cursor_pos: 0,
             scroll_offset: 0,
@@ -854,6 +878,7 @@ impl Agente {
             self.binary_mode = false;
             self.binary_detector.reset();
             self.text_decoder.reset();
+            self.waiting_output = false;
             self.cursor_pos = 0;
             self.guardar_en_historial(cmd);
             return Ok(());
@@ -864,6 +889,13 @@ impl Agente {
             payload.push(b'\n');
         }
 
+        // c2_client ignora las líneas vacías: si no queda ningún comando, no
+        // habrá marcador y el indicador de espera quedaría encendido para siempre.
+        let tiene_comando = self
+            .terminal_input
+            .lines()
+            .any(|linea| !linea.trim_end_matches('\r').is_empty());
+
         match self.tx_out.try_send(payload) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -873,6 +905,8 @@ impl Agente {
                 return Err("conexión cerrada (tx_out)".to_string());
             }
         }
+
+        self.waiting_output = tiene_comando;
 
         let texto_enviado = self.terminal_input.trim_end_matches('\n').to_string();
         self.push_output(&format!("[>] {}\n", texto_enviado));
@@ -900,6 +934,91 @@ impl Agente {
         }
     }
 
+    /// Quita del stream crudo los marcadores de fin de comando. Devuelve los
+    /// bytes que deben procesarse normalmente y si se consumió algún marcador.
+    ///
+    /// Se hace antes del detector binario y del decoder UTF-8/ANSI para que un
+    /// comando con salida binaria tampoco pierda su marcador.
+    fn strip_command_markers(&mut self, data: &[u8]) -> (Vec<u8>, bool) {
+        if data.is_empty() && self.marker_buf.is_empty() {
+            return (Vec::new(), false);
+        }
+
+        let mut buf = std::mem::take(&mut self.marker_buf);
+        buf.extend_from_slice(data);
+
+        let mut limpio = Vec::with_capacity(buf.len());
+        let mut inicio = 0usize;
+        let mut encontrado = false;
+
+        while let Some(rel) = buf[inicio..]
+            .windows(CMD_END_MARKER.len())
+            .position(|w| w == CMD_END_MARKER)
+        {
+            let pos = inicio + rel;
+            let preceded_by_nl = pos > 0 && buf[pos - 1] == b'\n';
+            if pos > 0 && !preceded_by_nl {
+                // No es el marcador del protocolo: lo dejamos pasar.
+                let end = pos + CMD_END_MARKER.len();
+                limpio.extend_from_slice(&buf[inicio..end]);
+                inicio = end;
+                continue;
+            }
+
+            let start = if preceded_by_nl { pos - 1 } else { pos };
+            let after_prefix = pos + CMD_END_MARKER.len();
+            let Some(nl) = buf[after_prefix..].iter().position(|&b| b == b'\n') else {
+                if buf.len() - after_prefix >= MAX_CMD_CODE_LEN {
+                    // Demasiado largo para ser un exit code: no era marcador.
+                    limpio.extend_from_slice(&buf[inicio..after_prefix]);
+                    inicio = after_prefix;
+                    continue;
+                }
+                // Marcador partido: retenemos desde su `\n` inicial si está
+                // en este chunk, o desde el token si ya se mostró antes.
+                limpio.extend_from_slice(&buf[inicio..start]);
+                self.marker_buf.extend_from_slice(&buf[start..]);
+                return (limpio, encontrado);
+            };
+
+            let code = &buf[after_prefix..after_prefix + nl];
+            let digits = if code.first() == Some(&b'-') {
+                &code[1..]
+            } else {
+                code
+            };
+            let valido = !digits.is_empty() && digits.iter().all(|b| b.is_ascii_digit());
+
+            if valido {
+                limpio.extend_from_slice(&buf[inicio..start]);
+                encontrado = true;
+                self.waiting_output = false;
+                if start == pos && limpio.is_empty() {
+                    // El `\n` inicial del marcador se mostró en un chunk previo.
+                    if self.terminal_output.ends_with('\n') {
+                        self.terminal_output.pop();
+                    }
+                }
+                inicio = after_prefix + nl + 1;
+            } else {
+                // No era el marcador: lo dejamos pasar como datos normales.
+                let end = pos + CMD_END_MARKER.len();
+                limpio.extend_from_slice(&buf[inicio..end]);
+                inicio = end;
+            }
+        }
+
+        let resto = &buf[inicio..];
+        let hold = marker_prefix_suffix_len(resto);
+        let split = resto.len() - hold;
+        limpio.extend_from_slice(&resto[..split]);
+        if hold > 0 {
+            self.marker_buf.extend_from_slice(&resto[split..]);
+        }
+
+        (limpio, encontrado)
+    }
+
     /// Agrega datos de red al buffer de salida del terminal.
     ///
     /// Todos los writes pasan por `push_output`, que garantiza
@@ -910,7 +1029,16 @@ impl Agente {
             return;
         }
 
-        if self.looks_binary(data) {
+        let (data, marcador) = self.strip_command_markers(data);
+        if data.is_empty() {
+            if marcador && self.binary_mode {
+                self.binary_mode = false;
+                self.push_output("\n[!] <FIN BINARIO> Volviendo a salida de texto.\n");
+            }
+            return;
+        }
+
+        if self.looks_binary(&data) {
             if !self.binary_mode {
                 self.binary_mode = true;
                 // Lo que el decoder tuviera a medias pertenecía al stream de
@@ -929,7 +1057,7 @@ impl Agente {
             self.push_output("\n[!] <FIN BINARIO> Volviendo a salida de texto.\n");
         }
 
-        let texto = self.text_decoder.feed(data);
+        let texto = self.text_decoder.feed(&data);
         if !texto.is_empty() {
             self.push_output(&texto);
         }
@@ -1572,6 +1700,7 @@ mod tests {
         // No debe limpiar el buffer local y sí debe enviar los bytes exactos.
         assert!(agente.terminal_output.contains("salida previa"));
         assert!(agente.terminal_output.contains("[>]  clear"));
+        assert!(agente.waiting_output);
         let enviado = rx.try_recv().unwrap();
         assert_eq!(enviado, b" clear \n");
 
@@ -1579,6 +1708,164 @@ mod tests {
         agente.cursor_pos = 5;
         agente.send_command().unwrap();
         assert!(agente.terminal_output.is_empty());
+        assert!(!agente.waiting_output);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn salida_larga_mantiene_la_espera_hasta_el_marcador() {
+        let mut agente = test_agente();
+        agente.waiting_output = true;
+
+        agente.append_terminal_output(b"linea 1\n");
+        assert!(agente.waiting_output);
+        agente.append_terminal_output(b"linea 2\n");
+        assert!(agente.waiting_output);
+
+        agente.append_terminal_output(b"\n__C2_CMD_END__:0\n");
+
+        assert_eq!(agente.terminal_output, "linea 1\nlinea 2\n");
+        assert!(!agente.waiting_output);
+    }
+
+    #[test]
+    fn marcador_completo_se_oculta_y_limpia_la_espera() {
+        let mut agente = test_agente();
+        agente.waiting_output = true;
+
+        agente.append_terminal_output(b"hola\n\n__C2_CMD_END__:0\n");
+
+        assert_eq!(agente.terminal_output, "hola\n");
+        assert!(!agente.waiting_output);
+    }
+
+    #[test]
+    fn marcador_partido_entre_chunks_se_oculta() {
+        let mut agente = test_agente();
+        agente.waiting_output = true;
+
+        for chunk in b"salida\n\n__C2_CMD_END__:3\n".chunks(1) {
+            agente.append_terminal_output(chunk);
+        }
+
+        assert_eq!(agente.terminal_output, "salida\n");
+        assert!(!agente.waiting_output);
+    }
+
+    #[test]
+    fn marcador_pegado_al_final_no_deja_restos() {
+        let mut agente = test_agente();
+        agente.waiting_output = true;
+
+        agente.append_terminal_output(b"sin salto\n__C2_CMD_END__:1\n");
+
+        assert_eq!(agente.terminal_output, "sin salto");
+        assert!(!agente.waiting_output);
+    }
+
+    #[test]
+    fn texto_que_parece_marcador_no_se_pierde() {
+        let mut agente = test_agente();
+
+        agente.append_terminal_output(b"hola\n__C2");
+        assert_eq!(agente.terminal_output, "hola\n");
+
+        agente.append_terminal_output(b"_nada\nfin");
+        assert_eq!(agente.terminal_output, "hola\n__C2_nada\nfin");
+    }
+
+    #[test]
+    fn marcador_coalescido_con_salida_binaria_limpia_la_espera() {
+        let mut agente = test_agente();
+        agente.waiting_output = true;
+
+        // El NUL garantiza la clasificación binaria; el marcador viene en el
+        // mismo read, que antes se descartaba entero.
+        agente.append_terminal_output(b"\0binario\n__C2_CMD_END__:0\n");
+
+        assert!(!agente.waiting_output);
+        assert!(agente.binary_mode);
+        assert!(!agente.terminal_output.contains("__C2_CMD_END__"));
+    }
+
+    #[test]
+    fn marcador_partido_tras_salida_binaria_limpia_la_espera() {
+        let mut agente = test_agente();
+        agente.waiting_output = true;
+
+        agente.append_terminal_output(b"\0binario\n__C2_CMD");
+        assert!(agente.binary_mode);
+
+        agente.append_terminal_output(b"_END__:7\n");
+
+        assert!(!agente.waiting_output);
+        assert!(
+            !agente.binary_mode,
+            "el fin del comando cierra el modo binario"
+        );
+    }
+
+    #[test]
+    fn marcador_se_oculta_en_cualquier_punto_de_corte() {
+        let casos: &[(&[u8], &str)] = &[
+            (
+                b"linea uno\nlinea dos\n\n__C2_CMD_END__:42\n",
+                "linea uno\nlinea dos\n",
+            ),
+            (b"sin salto\n__C2_CMD_END__:-1\n", "sin salto"),
+        ];
+
+        for &(flujo, esperado) in casos {
+            for corte in 0..=flujo.len() {
+                let mut agente = test_agente();
+                agente.waiting_output = true;
+
+                agente.append_terminal_output(&flujo[..corte]);
+                agente.append_terminal_output(&flujo[corte..]);
+
+                assert_eq!(agente.terminal_output, esperado, "corte en {corte}");
+                assert!(!agente.waiting_output, "corte en {corte}");
+            }
+        }
+    }
+
+    #[test]
+    fn lineas_vacias_no_dejan_la_espera_activa() {
+        let mut agente = test_agente();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        agente.tx_out = tx;
+
+        agente.terminal_input = "\n\n".to_string();
+        agente.cursor_pos = 2;
+        agente.send_command().unwrap();
+
+        assert!(!agente.waiting_output);
+        assert!(rx.try_recv().is_ok(), "el payload se envía igual");
+    }
+
+    #[test]
+    fn marcador_con_codigo_invalido_se_muestra_y_no_limpia_la_espera() {
+        let mut agente = test_agente();
+        agente.waiting_output = true;
+
+        agente.append_terminal_output(b"eco\n__C2_CMD_END__:abc\n");
+
+        assert!(agente.terminal_output.contains("__C2_CMD_END__:abc"));
+        assert!(agente.waiting_output);
+    }
+
+    #[test]
+    fn marcador_tardio_tras_clear_no_aparece() {
+        let mut agente = test_agente();
+        agente.waiting_output = true;
+
+        agente.append_terminal_output(b"salida\n");
+        agente.terminal_input = "clear".to_string();
+        agente.cursor_pos = 5;
+        agente.send_command().unwrap();
+        assert!(!agente.waiting_output);
+
+        agente.append_terminal_output(b"\n__C2_CMD_END__:0\n");
+        assert!(!agente.terminal_output.contains("__C2_CMD_END__"));
     }
 }

@@ -204,7 +204,7 @@ fn draw_terminal_output(
         })
         .collect();
 
-    let bottom_title = build_prefix_hint(app, theme);
+    let bottom_title = build_bottom_title(app, theme);
 
     f.render_widget(
         Paragraph::new(Text::from(lines))
@@ -701,6 +701,22 @@ fn spinner_char() -> &'static str {
 // FUNCIONES AUXILIARES
 // ─────────────────────────────────────────────────────────────────────────────
 
+fn build_bottom_title<'a>(app: &App, theme: &Theme) -> Line<'a> {
+    let mut line = build_prefix_hint(app, theme);
+
+    if app.current_agent().is_some_and(|a| a.waiting_output) {
+        line.spans.insert(
+            0,
+            Span::styled(
+                format!(" {} Esperando output ", spinner_char()),
+                theme.ai_loading,
+            ),
+        );
+    }
+
+    line
+}
+
 fn build_prefix_hint<'a>(app: &App, theme: &Theme) -> Line<'a> {
     if !app.ctrl_b_prefix {
         return Line::from("");
@@ -1060,6 +1076,57 @@ fn style_generic_line(tokens: &[String], theme: &Theme) -> Line<'static> {
 mod tests {
     use super::*;
     use ratatui::text::Text;
+
+    #[test]
+    fn indicador_esperando_output_solo_para_el_agente_seleccionado() {
+        use crate::app::App;
+        use crate::conn::ConnId;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        fn pantalla(terminal: &Terminal<TestBackend>) -> String {
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        }
+
+        let mut app = App::new(0);
+        let (tx1, _rx1) = tokio::sync::mpsc::channel(1);
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(1);
+        app.add_agent(ConnId::test(1), "127.0.0.1:1".parse().unwrap(), tx1);
+        app.add_agent(ConnId::test(2), "127.0.0.1:2".parse().unwrap(), tx2);
+        app.agentes[0].waiting_output = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let dibujar = |app: &App, terminal: &mut Terminal<TestBackend>| {
+            terminal
+                .draw(|f| {
+                    draw(f, app);
+                })
+                .unwrap();
+        };
+
+        dibujar(&app, &mut terminal);
+        assert!(pantalla(&terminal).contains("Esperando output"));
+
+        // Otro agente seleccionado: el indicador del primero no se filtra.
+        app.agente_seleccionado = 1;
+        dibujar(&app, &mut terminal);
+        assert!(!pantalla(&terminal).contains("Esperando output"));
+
+        // Al volver al agente que sigue esperando, el indicador reaparece.
+        app.agente_seleccionado = 0;
+        dibujar(&app, &mut terminal);
+        assert!(pantalla(&terminal).contains("Esperando output"));
+
+        app.agentes[0].waiting_output = false;
+        dibujar(&app, &mut terminal);
+        assert!(!pantalla(&terminal).contains("Esperando output"));
+    }
 
     #[test]
     fn terminal_scroll_cuenta_lineas_logicas_sin_wrap() {
