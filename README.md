@@ -143,6 +143,14 @@ C2_SERVER_IP=192.168.1.50 C2_SERVER_PORT=8989 \
 
 El cliente imprime `Conectado a <dirección>` al establecer la conexión. A partir de ahí el servidor puede seleccionarlo en la TUI y enviarle comandos.
 
+### Sesión de shell
+
+El cliente mantiene **un único shell por conexión**. Los comandos se escriben en el mismo `stdin`, así que `cd`, `export`, variables y funciones persisten entre envíos. Cada comando termina con el marcador `__C2_CMD_END__:<código>`, que el servidor oculta y usa para apagar el indicador de espera.
+
+Si el shell termina (por ejemplo, con `exit` o por un fallo), el cliente avisa en la salida, emite un marcador `-1` para destrabar al servidor y arranca un shell nuevo. El estado anterior se pierde y el mensaje queda visible.
+
+Al cerrar la conexión o recibir `Ctrl+C`/`SIGTERM`, el cliente mata el grupo de procesos del shell (en Windows usa `taskkill /T`) para no dejar procesos huérfanos.
+
 ## Cross-compilation a Windows
 
 El cliente puede compilarse para Windows desde Linux usando el target GNU y MinGW-w64.
@@ -248,4 +256,4 @@ Ahí se configuran los atajos (prefijo `Ctrl+B` por defecto) y el tema. Si el ar
   ```
 * **Cambiaste las variables y el cliente sigue usando la dirección anterior:** el binario ya estaba compilado. Volvé a compilar con las variables delante de `cargo build`/`cargo run`; si hace falta, `cargo clean -p c2_client`.
 * **El cliente no reconecta:** si la conexión se corta, hay que volver a ejecutarlo. No hay reconexión automática.
-* **Comando que lee `stdin`:** el cliente no asigna una PTY; los comandos interactivos pueden recibir EOF. La salida también puede quedar bufferizada por el proceso hijo.
+* **Comando que lee `stdin`:** el cliente no asigna una PTY. En Unix el `stdin` de cada comando se redirige a `/dev/null`, así que los comandos que esperan input reciben EOF y no consumen el comando siguiente. En Windows (PowerShell/cmd) esa redirección no está implementada: un comando que lea `stdin` puede consumir el comando siguiente y demorar el marcador. La salida también puede quedar bufferizada por el proceso hijo.

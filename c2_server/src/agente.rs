@@ -965,7 +965,12 @@ impl Agente {
                 continue;
             }
 
-            let start = if preceded_by_nl { pos - 1 } else { pos };
+            let mut start = if preceded_by_nl { pos - 1 } else { pos };
+            // En Windows el marcador llega con CRLF: se quita también el \r
+            // para no dejar un retorno de carro visible en la salida.
+            if start > 0 && buf[start - 1] == b'\r' {
+                start -= 1;
+            }
             let after_prefix = pos + CMD_END_MARKER.len();
             let Some(nl) = buf[after_prefix..].iter().position(|&b| b == b'\n') else {
                 if buf.len() - after_prefix >= MAX_CMD_CODE_LEN {
@@ -982,6 +987,7 @@ impl Agente {
             };
 
             let code = &buf[after_prefix..after_prefix + nl];
+            let code = code.strip_suffix(b"\r").unwrap_or(code);
             let digits = if code.first() == Some(&b'-') {
                 &code[1..]
             } else {
@@ -1750,6 +1756,19 @@ mod tests {
 
         assert_eq!(agente.terminal_output, "salida\n");
         assert!(!agente.waiting_output);
+    }
+
+    #[test]
+    fn marcador_con_crlf_se_oculta() {
+        let mut agente = test_agente();
+        agente.waiting_output = true;
+
+        agente.append_terminal_output(b"hola\r\n\r\n__C2_CMD_END__:0\r\n");
+        assert_eq!(agente.terminal_output, "hola\n");
+        assert!(!agente.waiting_output);
+
+        agente.append_terminal_output(b"sin salto\r\n__C2_CMD_END__:1\r\n");
+        assert_eq!(agente.terminal_output, "hola\nsin salto");
     }
 
     #[test]
